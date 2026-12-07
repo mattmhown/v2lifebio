@@ -1,0 +1,7 @@
+# Home-screen icons must be fetchable without the Basic-Auth challenge.
+# iOS Safari prefetches the apple-touch icon as a separate, unauthenticated
+# request at "Add to Home Screen" time; a 401 makes it silently fall back to
+# a screenshot tile. These files are brand images only — no private data.
+<IfModule mod_authz_core.c>
+  Require all granted
+</IfModule>

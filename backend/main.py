@@ -1,0 +1,1010 @@
+"""Life Bio v2 — stateless FastAPI service.
+
+Zero in-memory live session state, zero conversation history dicts,
+zero per-session locks. Restarting this process mid-call breaks
+nothing: every route is a pure function of its request plus Supabase.
+
+All /v1/* routes sit behind Apache Basic Auth -> api.php, which forwards
+the X-Life-Bio-Service header (validated with hmac.compare_digest).
+"""
+
+import asyncio
+import hmac
+import json
+import logging
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
+
+from . import db
+from .assemblyai import aai
+from .config import settings
+from .dossier import (
+    build_dossier,
+    build_life_spine,
+    build_suggested_topics,
+    replay_turns_block,
+    tokenize,
+)
+from .models import (
+    ArcCreate,
+    ArcPatch,
+    BaselineRequest,
+    DossierRequest,
+    EraCreate,
+    EraPatch,
+    Extraction,
+    FinishRequest,
+    MomentPatch,
+    PrepareLiveRequest,
+    PrepareRecordRequest,
+    ReconnectLiveRequest,
+    SessionPatch,
+)
+from .prompts import (
+    LOAD_TOPIC_CONTEXT_TOOL,
+    extraction_rules,
+    rubi_live_instructions,
+)
+from .sanitise import normalise_space, sanitise_extraction
+from .xai import xai
+
+logger = logging.getLogger("life-bio")
+logging.basicConfig(level=logging.INFO)
+
+app = FastAPI(title="Life Bio API", docs_url=None, redoc_url=None)
+
+# In-flight extraction dedupe only — never live session state.
+processing: set[str] = set()
+background_tasks: set[asyncio.Task] = set()
+
+
+@app.exception_handler(db.DatabaseError)
+async def database_error_handler(_: Request, error: db.DatabaseError):
+    return JSONResponse(
+        status_code=error.status if error.status >= 400 else 502,
+        content={"detail": error.message},
+    )
+
+
+@app.exception_handler(RuntimeError)
+async def runtime_error_handler(_: Request, error: RuntimeError):
+    logger.error("Runtime error: %s", str(error)[:300])
+    return JSONResponse(
+        status_code=502,
+        content={"detail": "Upstream provider error."},
+    )
+
+
+@app.middleware("http")
+async def service_guard(request: Request, call_next):
+    if request.url.path.startswith("/v1"):
+        supplied = request.headers.get("X-Life-Bio-Service", "")
+        expected = settings.backend_secret
+        if (
+            not expected
+            or not supplied
+            or not hmac.compare_digest(supplied, expected)
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Service authentication required"},
+            )
+    return await call_next(request)
+
+
+@app.on_event("startup")
+async def startup() -> None:
+    await db.connect()
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    await db.close()
+    await xai.close()
+    await aai.close()
+
+
+def encoded(value):
+    return jsonable_encoder(value)
+
+
+def eq(value) -> str:
+    return f"eq.{value}"
+
+
+# ================================================== shared reads
+
+async def get_session(session_id: UUID) -> dict:
+    row = await db.db().fetchrow(
+        "sessions",
+        params={"select": "*", "id": eq(session_id)},
+    )
+    if row is None:
+        raise HTTPException(404, "Session not found")
+    return row
+
+
+async def list_eras() -> list[dict]:
+    return await db.db().fetch(
+        "era_index",
+        params={
+            "select": "*",
+            "order": "start_year.asc.nullslast,end_year.asc.nullslast,title.asc",
+        },
+    )
+
+
+async def list_arcs() -> list[dict]:
+    return await db.db().fetch(
+        "arc_index",
+        params={
+            "select": "*",
+            "order": "kind.asc,sort_order.asc,title.asc",
+        },
+    )
+
+
+async def bootstrap_payload() -> dict:
+    payload = await db.db().rpc("get_bootstrap_payload")
+    if not isinstance(payload, dict):
+        raise db.DatabaseError(502, "Malformed bootstrap payload")
+    payload["suggested_topics"] = build_suggested_topics(payload)
+    return payload
+
+
+async def canonical_names() -> tuple[list[str], list[str]]:
+    rows = await db.db().fetch(
+        "moment_index",
+        params={"select": "people,places", "limit": "10000"},
+    )
+    people: set[str] = set()
+    places: set[str] = set()
+    for row in rows:
+        people.update(
+            name.strip()
+            for name in (row.get("people") or [])
+            if name.strip()
+        )
+        places.update(
+            name.strip()
+            for name in (row.get("places") or [])
+            if name.strip()
+        )
+    return sorted(people), sorted(places)
+
+
+async def uncommitted_sessions() -> list[dict]:
+    return await db.db().fetch(
+        "sessions",
+        params={
+            "select": (
+                "id,status,summary,transcript,started_at,ended_at,"
+                "topic_directive"
+            ),
+            "status": "in.(saved,extracted)",
+            "order": "started_at.desc",
+            "limit": "4",
+        },
+    )
+
+
+async def search_matches(
+    topic: str,
+    era_id: UUID | None,
+    arc_id: UUID | None,
+    *,
+    limit: int = 14,
+    timeout: float | None = None,
+) -> list[dict]:
+    tokens = tokenize(topic)
+    result = await db.db().rpc(
+        "search_moments_hybrid",
+        {
+            "p_query": topic,
+            "p_tokens": tokens,
+            "p_era_id": str(era_id) if era_id else None,
+            "p_arc_id": str(arc_id) if arc_id else None,
+            "p_turning_point_only": False,
+            "p_strict_filter": False,
+            "p_limit": limit,
+        },
+        timeout=timeout,
+    )
+    if isinstance(result, list):
+        return result
+    return []
+
+
+async def build_session_dossier(
+    *,
+    topic: str,
+    era_id: UUID | None,
+    arc_id: UUID | None,
+    open_ended: bool,
+    timeout: float | None = None,
+) -> tuple[str, list[str], list[dict]]:
+    """Returns (dossier_text, recalled_moment_ids, suggested_topics)."""
+    payload = await bootstrap_payload()
+
+    if open_ended:
+        spine = build_life_spine(
+            payload.get("eras", []), payload.get("arcs", [])
+        )
+        suggestions = payload.get("suggested_topics", [])
+        if suggestions:
+            lines = "\n".join(
+                f"- {card['title']}" for card in suggestions
+            )
+            spine = f"{spine}\n\nSUGGESTED TOPICS:\n{lines}"
+        return spine, [], payload.get("suggested_topics", [])
+
+    matches, uncommitted = await asyncio.gather(
+        search_matches(
+            topic, era_id, arc_id, timeout=timeout
+        ),
+        uncommitted_sessions(),
+    )
+
+    dossier, recalled = build_dossier(
+        topic=topic,
+        eras=payload.get("eras", []),
+        arcs=payload.get("arcs", []),
+        matches=matches,
+        uncommitted_sessions=uncommitted,
+    )
+    return dossier, recalled, payload.get("suggested_topics", [])
+
+
+def topic_from_target(
+    topic_directive: str,
+    era: dict | None,
+    arc: dict | None,
+    moment: dict | None,
+) -> str:
+    if normalise_space(topic_directive):
+        return normalise_space(topic_directive)
+    if moment:
+        return normalise_space(moment.get("title", ""))
+    if era:
+        return normalise_space(era.get("title", ""))
+    if arc:
+        return normalise_space(arc.get("title", ""))
+    return ""
+
+
+# ================================================== health
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/v1/bootstrap")
+async def bootstrap():
+    payload = await bootstrap_payload()
+    payload["owner_name"] = settings.owner_name
+    return encoded(payload)
+
+
+# ================================================== live sessions
+
+@app.post("/v1/sessions/prepare-live")
+async def prepare_live(payload: PrepareLiveRequest):
+    secret_task = xai.mint_client_secret()
+
+    eras = await list_eras()
+    arcs = await list_arcs()
+    moment = None
+    if payload.moment_id:
+        moment = await db.db().fetchrow(
+            "moment_index",
+            params={"select": "*", "id": eq(payload.moment_id)},
+        )
+
+    era = next(
+        (row for row in eras if str(row["id"]) == str(payload.era_id)),
+        None,
+    ) if payload.era_id else None
+    arc = next(
+        (row for row in arcs if str(row["id"]) == str(payload.arc_id)),
+        None,
+    ) if payload.arc_id else None
+
+    topic = topic_from_target(
+        payload.topic_directive, era, arc, moment
+    )
+
+    dossier_task = build_session_dossier(
+        topic=topic,
+        era_id=payload.era_id,
+        arc_id=payload.arc_id,
+        open_ended=payload.open_ended,
+    )
+
+    secret, (dossier, recalled, suggestions) = await asyncio.gather(
+        secret_task, dossier_task
+    )
+
+    instructions = rubi_live_instructions(
+        dossier_text=dossier,
+        suggestions=suggestions,
+        open_ended=payload.open_ended,
+    )
+
+    return encoded({
+        "session_id": str(uuid4()),
+        "token": secret,
+        "model": settings.xai_realtime_model,
+        "voice": settings.xai_realtime_voice,
+        "instructions": instructions,
+        "tools": [LOAD_TOPIC_CONTEXT_TOOL],
+        "recalled_moment_ids": recalled,
+        "open_ended": payload.open_ended,
+        "max_session_seconds": settings.max_session_seconds,
+    })
+
+
+@app.post("/v1/sessions/reconnect-live")
+async def reconnect_live(payload: ReconnectLiveRequest):
+    eras = await list_eras()
+    arcs = await list_arcs()
+
+    era = next(
+        (row for row in eras if str(row["id"]) == str(payload.era_id)),
+        None,
+    ) if payload.era_id else None
+    arc = next(
+        (row for row in arcs if str(row["id"]) == str(payload.arc_id)),
+        None,
+    ) if payload.arc_id else None
+
+    topic = topic_from_target(payload.topic_directive, era, arc, None)
+
+    secret, (dossier, recalled, _) = await asyncio.gather(
+        xai.mint_client_secret(),
+        build_session_dossier(
+            topic=topic,
+            era_id=payload.era_id,
+            arc_id=payload.arc_id,
+            open_ended=False,
+        ),
+    )
+
+    recalled_set = {str(value) for value in payload.recalled_moment_ids}
+    recalled_set.update(recalled)
+
+    turns = [turn.model_dump() for turn in payload.recent_turns]
+    instructions = rubi_live_instructions(
+        dossier_text=dossier,
+        suggestions=None,
+        open_ended=False,
+        continuation=True,
+    )
+    if turns:
+        instructions += (
+            "\n\nCONVERSATION SO FAR (the last turns before the "
+            "connection dropped — continue from here):\n"
+            + replay_turns_block(turns[-8:])
+        )
+
+    return encoded({
+        "token": secret,
+        "model": settings.xai_realtime_model,
+        "voice": settings.xai_realtime_voice,
+        "instructions": instructions,
+        "tools": [LOAD_TOPIC_CONTEXT_TOOL],
+        "recalled_moment_ids": sorted(recalled_set),
+    })
+
+
+@app.post("/v1/archive/dossier")
+async def archive_dossier(payload: DossierRequest):
+    try:
+        dossier, recalled = await asyncio.wait_for(
+            _dossier_for_tool(payload),
+            timeout=4.0,
+        )
+    except (asyncio.TimeoutError, TimeoutError, db.DatabaseError):
+        logger.warning("Dossier lookup fell back; topic=%r", payload.topic)
+        return encoded({
+            "dossier_text": (
+                "(The archive could not be reached quickly. Continue "
+                "from memory and conversation alone; do not invent "
+                "recorded details.)"
+            ),
+            "recalled_moment_ids": [],
+        })
+
+    return encoded({
+        "dossier_text": dossier,
+        "recalled_moment_ids": recalled,
+    })
+
+
+async def _dossier_for_tool(payload: DossierRequest):
+    eras = await list_eras()
+    arcs = await list_arcs()
+
+    matches, uncommitted = await asyncio.gather(
+        search_matches(
+            payload.topic,
+            payload.era_id,
+            payload.arc_id,
+            timeout=3.0,
+        ),
+        uncommitted_sessions(),
+    )
+
+    dossier, recalled = build_dossier(
+        topic=payload.topic,
+        eras=eras,
+        arcs=arcs,
+        matches=matches,
+        uncommitted_sessions=uncommitted,
+    )
+    return dossier, recalled
+
+
+# ================================================== record sessions
+
+@app.post("/v1/sessions/prepare-record")
+async def prepare_record(payload: PrepareRecordRequest):
+    token = await aai.mint_token("streaming")
+
+    return encoded({
+        "session_id": str(uuid4()),
+        "stt": {
+            "websocket_url": "wss://streaming.assemblyai.com/v3/ws",
+            "token": token,
+            "model": settings.aai_record_model,
+            "sample_rate": 16000,
+            "min_turn_silence_ms": settings.aai_record_min_turn_silence_ms,
+            "max_turn_silence_ms": settings.aai_record_max_turn_silence_ms,
+        },
+        "max_session_seconds": settings.max_session_seconds,
+    })
+
+
+# ================================================== finish & edit
+
+@app.post("/v1/sessions/finish")
+async def finish_session(payload: FinishRequest):
+    turns = []
+    for turn in payload.transcript:
+        text = turn.text.strip()
+        if not text:
+            continue
+        item = {
+            "i": len(turns),
+            "speaker": turn.speaker,
+            "text": text,
+        }
+        if turn.stopped_early:
+            item["stopped_early"] = True
+        turns.append(item)
+
+    row = await db.db().rpc(
+        "save_session",
+        {
+            "p_session_id": str(payload.session_id),
+            "p_mode": payload.mode,
+            "p_topic_directive": payload.topic_directive,
+            "p_focus_era_id": (
+                str(payload.focus_era_id)
+                if payload.focus_era_id else None
+            ),
+            "p_focus_arc_id": (
+                str(payload.focus_arc_id)
+                if payload.focus_arc_id else None
+            ),
+            "p_focus_moment_id": (
+                str(payload.focus_moment_id)
+                if payload.focus_moment_id else None
+            ),
+            "p_started_at": payload.started_at.isoformat(),
+            "p_ended_at": payload.ended_at.isoformat(),
+            "p_transcript": turns,
+            "p_recalled_moment_ids": [
+                str(value) for value in payload.recalled_moment_ids
+            ],
+        },
+    )
+
+    if isinstance(row, dict) and "id" not in row:
+        row = await get_session(payload.session_id)
+    return encoded(row)
+
+
+@app.get("/v1/sessions/{session_id}")
+async def session_detail(session_id: UUID):
+    return encoded(await get_session(session_id))
+
+
+@app.patch("/v1/sessions/{session_id}")
+async def edit_session(session_id: UUID, payload: SessionPatch):
+    changes = payload.model_dump(exclude_unset=True)
+
+    if not changes:
+        raise HTTPException(400, "No changes supplied")
+
+    if "transcript" in changes and changes["transcript"] is not None:
+        changes["transcript"] = [
+            {
+                "i": index,
+                "speaker": turn["speaker"],
+                "text": turn["text"].strip(),
+                **(
+                    {"stopped_early": True}
+                    if turn.get("stopped_early")
+                    else {}
+                ),
+            }
+            for index, turn in enumerate(changes["transcript"])
+            if turn["text"].strip()
+        ]
+
+    rows = await db.db().update(
+        "sessions",
+        changes,
+        params={"id": eq(session_id)},
+    )
+
+    if not rows:
+        raise HTTPException(404, "Session not found")
+
+    return encoded(rows[0])
+
+
+# ================================================== extraction
+
+async def extraction_messages(session: dict) -> list[dict]:
+    eras, arcs, (people, places), recalled_rows = await asyncio.gather(
+        list_eras(),
+        list_arcs(),
+        canonical_names(),
+        _recalled_moments(session),
+    )
+
+    glossary = settings.canonical_glossary
+    canonical_people = sorted(set(people) | set(glossary.keys()))
+    canonical_places = sorted(set(places))
+
+    payload = {
+        "owner": {
+            "name": settings.owner_name,
+            "birth_year": settings.owner_birth_year,
+            "pov": settings.narrative_pov,
+        },
+        "mode": session["mode"],
+        "topic_directive": session.get("topic_directive", ""),
+        "started_at": session.get("started_at"),
+        "transcript": session["transcript"],
+        "eras": [
+            {
+                "id": era["id"],
+                "title": era["title"],
+                "start_year": era.get("start_year"),
+                "end_year": era.get("end_year"),
+            }
+            for era in eras
+        ],
+        "arcs": [
+            {
+                "id": arc["id"],
+                "slug": arc.get("slug"),
+                "title": arc["title"],
+                "kind": arc["kind"],
+            }
+            for arc in arcs
+        ],
+        "canonical_people": canonical_people,
+        "canonical_places": canonical_places,
+        "recalled_moments": recalled_rows,
+    }
+
+    return [
+        {"role": "system", "content": extraction_rules()},
+        {
+            "role": "user",
+            "content": json.dumps(payload, ensure_ascii=False),
+        },
+    ]
+
+
+async def _recalled_moments(session: dict) -> list[dict]:
+    recalled = session.get("recalled_moment_ids") or []
+    if not recalled:
+        return []
+    id_list = ",".join(str(value) for value in recalled)
+    rows = await db.db().fetch(
+        "moment_index",
+        params={
+            "select": "id,title,date_text,body",
+            "id": f"in.({id_list})",
+        },
+    )
+    return [
+        {
+            "title": row.get("title"),
+            "date_text": row.get("date_text"),
+            "body": row.get("body"),
+        }
+        for row in rows
+    ]
+
+
+async def run_extraction(session_id: UUID) -> None:
+    key = str(session_id)
+
+    try:
+        session = await get_session(session_id)
+
+        has_owner_text = any(
+            turn["speaker"] == "user" and turn["text"].strip()
+            for turn in session["transcript"]
+        )
+
+        if not has_owner_text:
+            raise RuntimeError(
+                "The transcript contains no owner speech to extract"
+            )
+
+        raw = await aai.extract(
+            Extraction.model_json_schema(),
+            await extraction_messages(session),
+        )
+
+        extraction = Extraction.model_validate(raw)
+        eras, arcs = await asyncio.gather(list_eras(), list_arcs())
+        extraction = sanitise_extraction(extraction, session, eras, arcs)
+
+        rows = await db.db().update(
+            "sessions",
+            {
+                "extraction": extraction.model_dump(mode="json"),
+                "summary": extraction.summary,
+                "status": "extracted",
+                "process_error": None,
+            },
+            params={
+                "id": eq(session_id),
+                "status": "neq.committed",
+            },
+        )
+
+        if not rows:
+            logger.info(
+                "Extraction result ignored because session %s "
+                "was committed",
+                session_id,
+            )
+
+    except Exception as error:
+        logger.exception(
+            "Extraction failed for session %s",
+            session_id,
+        )
+
+        try:
+            await db.db().update(
+                "sessions",
+                {
+                    "status": "failed",
+                    "process_error": str(error)[:2000],
+                },
+                params={
+                    "id": eq(session_id),
+                    "status": "neq.committed",
+                },
+            )
+        except Exception:
+            logger.exception(
+                "Could not persist extraction failure for session %s",
+                session_id,
+            )
+    finally:
+        processing.discard(key)
+
+
+@app.post("/v1/sessions/{session_id}/process")
+async def process_session(session_id: UUID):
+    session = await get_session(session_id)
+
+    if session["status"] == "committed":
+        raise HTTPException(
+            400,
+            "A committed session does not need reprocessing",
+        )
+
+    key = str(session_id)
+
+    if key in processing:
+        return {"status": "processing"}
+
+    processing.add(key)
+
+    try:
+        rows = await db.db().update(
+            "sessions",
+            {
+                "status": "saved",
+                "process_error": None,
+                "extraction": None,
+                "summary": None,
+            },
+            params={
+                "id": eq(session_id),
+                "status": "neq.committed",
+            },
+        )
+    except Exception:
+        processing.discard(key)
+        raise
+
+    if not rows:
+        processing.discard(key)
+        raise HTTPException(
+            400,
+            "A committed session does not need reprocessing",
+        )
+
+    task = asyncio.create_task(run_extraction(session_id))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+    return {"status": "processing"}
+
+
+@app.post("/v1/sessions/{session_id}/commit")
+async def commit_session(session_id: UUID, payload: Extraction):
+    session = await get_session(session_id)
+
+    if session["status"] == "committed":
+        raise HTTPException(400, "Session is already committed")
+
+    eras, arcs = await asyncio.gather(list_eras(), list_arcs())
+    extraction = sanitise_extraction(payload, session, eras, arcs)
+
+    result = await db.db().rpc(
+        "commit_extraction",
+        {
+            "p_session_id": str(session_id),
+            "p_extraction": extraction.model_dump(mode="json"),
+        },
+    )
+
+    return encoded({
+        **(result or {}),
+        "bootstrap": await bootstrap_payload(),
+    })
+
+
+@app.post("/v1/sessions/{session_id}/discard")
+async def discard_session(session_id: UUID):
+    await get_session(session_id)
+
+    rows = await db.db().update(
+        "sessions",
+        {
+            "status": "discarded",
+            "extraction": None,
+            "summary": None,
+            "process_error": None,
+        },
+        params={
+            "id": eq(session_id),
+            "status": "neq.committed",
+        },
+    )
+
+    if not rows:
+        raise HTTPException(
+            400,
+            "A committed extraction cannot be discarded",
+        )
+
+    return {"discarded": True}
+
+
+# ================================================== moments
+
+@app.get("/v1/moments")
+async def moments_index(
+    q: str = "",
+    era_id: UUID | None = None,
+    arc_id: UUID | None = None,
+    turning_point_only: bool = False,
+    limit: int = 30,
+):
+    limit = max(1, min(limit, 100))
+    rows = await db.db().rpc(
+        "search_moments_hybrid",
+        {
+            "p_query": q,
+            "p_tokens": tokenize(q),
+            "p_era_id": str(era_id) if era_id else None,
+            "p_arc_id": str(arc_id) if arc_id else None,
+            "p_turning_point_only": turning_point_only,
+            "p_strict_filter": True,
+            "p_limit": limit,
+        },
+    )
+    return encoded(rows or [])
+
+
+@app.get("/v1/moments/{moment_id}")
+async def moment_detail(moment_id: UUID):
+    row = await db.db().fetchrow(
+        "moment_index",
+        params={"select": "*", "id": eq(moment_id)},
+    )
+    if row is None:
+        raise HTTPException(404, "Moment not found")
+    return encoded(row)
+
+
+@app.patch("/v1/moments/{moment_id}")
+async def update_moment(moment_id: UUID, payload: MomentPatch):
+    existing = await db.db().fetchrow(
+        "moments",
+        params={"select": "id", "id": eq(moment_id)},
+    )
+    if existing is None:
+        raise HTTPException(404, "Moment not found")
+
+    changes = payload.model_dump(exclude_unset=True)
+
+    era_ids = changes.pop("era_ids", None)
+    arc_ids = changes.pop("arc_ids", None)
+
+    if changes:
+        rows = await db.db().update(
+            "moments",
+            changes,
+            params={"id": eq(moment_id)},
+        )
+        if not rows:
+            raise HTTPException(404, "Moment not found")
+
+    if era_ids is not None or arc_ids is not None:
+        await db.db().rpc(
+            "set_moment_links",
+            {
+                "p_moment_id": str(moment_id),
+                "p_era_ids": [str(v) for v in (era_ids or [])],
+                "p_arc_ids": [str(v) for v in (arc_ids or [])],
+            },
+        )
+
+    row = await db.db().fetchrow(
+        "moment_index",
+        params={"select": "*", "id": eq(moment_id)},
+    )
+    return encoded(row)
+
+
+@app.delete("/v1/moments/{moment_id}")
+async def delete_moment(moment_id: UUID):
+    await db.db().delete(
+        "moments",
+        params={"id": eq(moment_id)},
+    )
+    return {"deleted": True}
+
+
+# ================================================== eras
+
+@app.get("/v1/eras")
+async def eras_index():
+    return encoded(await list_eras())
+
+
+@app.post("/v1/eras")
+async def create_era(payload: EraCreate):
+    rows = await db.db().insert(
+        "eras",
+        payload.model_dump(mode="json"),
+    )
+    return encoded(rows[0] if rows else None)
+
+
+@app.patch("/v1/eras/{era_id}")
+async def update_era(era_id: UUID, payload: EraPatch):
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(400, "No changes supplied")
+
+    rows = await db.db().update(
+        "eras",
+        changes,
+        params={"id": eq(era_id)},
+    )
+    if not rows:
+        raise HTTPException(404, "Era not found")
+    return encoded(rows[0])
+
+
+@app.delete("/v1/eras/{era_id}")
+async def delete_era(era_id: UUID):
+    await db.db().delete(
+        "moment_eras",
+        params={"era_id": eq(era_id)},
+    )
+    await db.db().delete(
+        "eras",
+        params={"id": eq(era_id)},
+    )
+    return {"deleted": True}
+
+
+@app.post("/v1/eras/{era_id}/baseline")
+async def set_era_baseline(era_id: UUID, payload: BaselineRequest):
+    rows = await db.db().update(
+        "eras",
+        {"baseline_status": payload.status},
+        params={"id": eq(era_id)},
+    )
+    if not rows:
+        raise HTTPException(404, "Era not found")
+    return encoded(rows[0])
+
+
+# ================================================== arcs
+
+@app.get("/v1/arcs")
+async def arcs_index():
+    return encoded(await list_arcs())
+
+
+@app.post("/v1/arcs")
+async def create_arc(payload: ArcCreate):
+    changes = payload.model_dump(mode="json")
+    if payload.kind == "storyline" and not changes.get("slug"):
+        changes.pop("slug", None)
+    rows = await db.db().insert("arcs", changes)
+    return encoded(rows[0] if rows else None)
+
+
+@app.patch("/v1/arcs/{arc_id}")
+async def update_arc(arc_id: UUID, payload: ArcPatch):
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(400, "No changes supplied")
+
+    rows = await db.db().update(
+        "arcs",
+        changes,
+        params={"id": eq(arc_id)},
+    )
+    if not rows:
+        raise HTTPException(404, "Arc not found")
+    return encoded(rows[0])
+
+
+@app.delete("/v1/arcs/{arc_id}")
+async def delete_arc(arc_id: UUID, force: bool = False):
+    arc = await db.db().fetchrow(
+        "arcs",
+        params={"select": "id,kind,title", "id": eq(arc_id)},
+    )
+    if arc is None:
+        raise HTTPException(404, "Arc not found")
+
+    if arc["kind"] == "core" and not force:
+        raise HTTPException(
+            400,
+            "Core arcs cannot be deleted; pass force=true to override",
+        )
+
+    await db.db().delete(
+        "moment_arcs",
+        params={"arc_id": eq(arc_id)},
+    )
+    await db.db().delete(
+        "arcs",
+        params={"id": eq(arc_id)},
+    )
+    return {"deleted": True}

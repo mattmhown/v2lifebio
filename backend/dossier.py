@@ -1,0 +1,512 @@
+"""Context engine for Life Bio v2.
+
+Two jobs, both deterministic, zero live LLM calls:
+
+1. build_suggested_topics() — 2D Era x Arc topic suggestions computed
+   straight from get_bootstrap_payload().
+2. build_dossier() — the strict <= 7,200-char tiered dossier packer.
+   Whether the archive holds 55 or 5,000 moments, the output is bounded
+   by character budgets, never by item counts alone.
+"""
+
+import re
+from datetime import datetime, timedelta, timezone
+
+from .config import settings
+
+# Hard tier caps (chars). Total ceiling 7,200 (~1,800 tokens).
+TIER1_CAP = 1800
+TIER1_ERAS_CAP = 1450
+TIER1_ARCS_CAP = 350
+TIER2_CAP = 2600
+TIER3_CAP = 1800
+TIER4_CAP = 1000
+TOTAL_CAP = TIER1_CAP + TIER2_CAP + TIER3_CAP + TIER4_CAP
+
+TIER2_BODY_CAP = 600
+TIER4_TURN_CAP = 200
+TIER1_DESC_CAP = 90
+UNCOMMITTED_WINDOW_DAYS = 14
+
+STOPWORDS = frozenset("""
+a about after all also an and any are as at be because been before being
+between both but by can could did do does doing done down during each
+few for from get got had has have having he her here hers him his how
+i if in into is it its just like made make many me more most much my
+no nor not now of off on once one only or other our out over own said
+same she should so some such than that the their them then there these
+they this those through to too under until up us use used very was we
+well were what when where which while who whom why will with within
+would year years yes yet you your
+""".split())
+
+
+def normalise_space(value: str) -> str:
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def tokenize(query: str) -> list[str]:
+    """Pre-cleaned deduplicated lowercase tokens for search_moments_hybrid.
+
+    len >= 3, stopwords stripped, tsquery-unsafe characters removed.
+    """
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for raw in (query or "").lower().split():
+        token = re.sub(r"[^a-z0-9]", "", raw)
+        if len(token) < 3 or token in STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        tokens.append(token)
+    return tokens
+
+
+class _Tier:
+    """Character-budget accumulator: stops the moment the next item
+    would exceed the cap. The section header counts against the cap so
+    the total dossier is mathematically bounded."""
+
+    def __init__(self, cap: int, header: str = "") -> None:
+        self.cap = cap
+        self.header = header
+        self.parts: list[str] = []
+        self.used = len(header) + (1 if header else 0)
+
+    def try_add(self, text: str) -> bool:
+        cost = len(text) + (1 if self.parts else 0)
+        if self.used + cost > self.cap:
+            return False
+        self.parts.append(text)
+        self.used += cost
+        return True
+
+    def force_add(self, text: str) -> None:
+        """Used only where the spec mandates inclusion (the life spine)."""
+        cost = len(text) + (1 if self.parts else 0)
+        if self.used + cost > self.cap:
+            raise ValueError(
+                f"Forced tier text exceeds {self.cap}-char cap"
+            )
+        self.parts.append(text)
+        self.used += cost
+
+    def text(self) -> str:
+        if not self.parts:
+            return ""
+        body = "\n".join(self.parts)
+        return f"{self.header}\n{body}" if self.header else body
+
+
+def _era_line(era: dict) -> str:
+    span = ""
+    if era.get("start_year") or era.get("end_year"):
+        span = (
+            f"{era.get('start_year') or '?'}–"
+            f"{era.get('end_year') or '?'} "
+        )
+    title = era.get("title", "")
+    description = normalise_space(era.get("description", ""))
+    line = f"{span}{title}: {description[:TIER1_DESC_CAP]}".rstrip(": ").strip()
+    return line
+
+
+def _arc_titles(arcs: list[dict]) -> str:
+    core = [
+        arc["title"] for arc in arcs if arc.get("kind") == "core"
+    ]
+    storylines = [
+        arc["title"] for arc in arcs if arc.get("kind") == "storyline"
+    ]
+    parts = []
+    if core:
+        parts.append("Core: " + ", ".join(core))
+    if storylines:
+        parts.append("Storylines: " + ", ".join(storylines))
+    return " | ".join(parts)
+
+
+def _moment_block(match: dict) -> str:
+    header_bits = []
+    if match.get("date_text"):
+        header_bits.append(f"[{match['date_text']}]")
+    if match.get("is_turning_point"):
+        header_bits.append("TURNING POINT")
+    arcs = [
+        arc.get("title", "")
+        for arc in match.get("arcs", [])
+        if arc.get("title")
+    ]
+    if arcs:
+        header_bits.append("Arcs: " + ", ".join(arcs))
+    if match.get("people"):
+        header_bits.append("People: " + ", ".join(match["people"]))
+    if match.get("places"):
+        header_bits.append("Places: " + ", ".join(match["places"]))
+
+    lines = [match.get("title", "Untitled")]
+    if header_bits:
+        lines.append(" ".join(header_bits))
+    body = normalise_space(match.get("body", ""))
+    if body:
+        lines.append(body[:TIER2_BODY_CAP])
+    return "\n".join(lines)
+
+
+def _one_liner(match: dict) -> str:
+    arcs = [
+        arc.get("title", "")
+        for arc in match.get("arcs", [])
+        if arc.get("title")
+    ]
+    context_bits = [
+        arcs,
+        list(match.get("people") or []),
+        list(match.get("places") or []),
+    ]
+    context = "; ".join(
+        ", ".join(bits) for bits in context_bits if bits
+    )
+    date_text = match.get("date_text") or ""
+    title = match.get("title", "Untitled")
+    prefix = f"[{date_text}] " if date_text else ""
+    suffix = f" ({context})" if context else ""
+    return f"{prefix}{title}{suffix}"
+
+
+def build_life_spine(
+    eras: list[dict],
+    arcs: list[dict],
+) -> str:
+    """Tier 1: all 10 eras + active arc titles, <= 1,800 chars total
+    (header included)."""
+    header = "LIFE SPINE:"
+    header_cost = len(header) + 1
+    eras_tier = _Tier(TIER1_ERAS_CAP)
+    for era in eras:
+        line = _era_line(era)
+        if eras_tier.try_add(line):
+            continue
+        # Shrink the description further rather than dropping a spine era.
+        budget = (
+            TIER1_ERAS_CAP
+            - eras_tier.used
+            - (1 if eras_tier.parts else 0)
+            - (len(line) - TIER1_DESC_CAP)
+        )
+        if budget > 10:
+            eras_tier.force_add(line[: len(line) - TIER1_DESC_CAP + budget])
+        else:
+            break
+
+    arcs_tier = _Tier(
+        TIER1_CAP - header_cost - eras_tier.used,
+    )
+    arcs_line = _arc_titles(arcs)
+    if arcs_line:
+        arcs_tier.try_add(arcs_line)
+
+    return "\n".join(
+        part
+        for part in (header, eras_tier.text(), arcs_tier.text())
+        if part
+    )
+
+
+def _glossary_hints(topic: str, tokens: list[str]) -> str:
+    glossary = settings.canonical_glossary
+    if not glossary:
+        return ""
+    topic_lower = (topic or "").lower()
+    hints = []
+    for key, value in glossary.items():
+        key_lower = key.lower()
+        relevant = (
+            key_lower in topic_lower
+            or any(token in key_lower.split() for token in tokens)
+        )
+        if relevant:
+            hints.append(f"{key} = {value}")
+    return "\n".join(hints[:6])
+
+
+def _uncommitted_notes(sessions: list[dict]) -> list[str]:
+    """Up to 2 uncommitted (saved/extracted) sessions from the last 14
+    days: summary, or the 2 longest substantive user turns — never the
+    first 2 greeting turns."""
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=UNCOMMITTED_WINDOW_DAYS
+    )
+    notes: list[str] = []
+
+    def started_at(row: dict) -> datetime:
+        value = row.get("started_at")
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(
+                tzinfo=timezone.utc
+            )
+        try:
+            return datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
+        except (TypeError, ValueError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+
+    recent = [
+        row for row in sessions
+        if row.get("status") in ("saved", "extracted")
+        and started_at(row) >= cutoff
+    ]
+    recent.sort(key=started_at, reverse=True)
+
+    for row in recent[:2]:
+        summary = normalise_space(row.get("summary") or "")
+        if summary:
+            notes.append(summary[:TIER4_TURN_CAP])
+            continue
+
+        turns = [
+            turn for turn in (row.get("transcript") or [])
+            if isinstance(turn, dict)
+            and turn.get("speaker") == "user"
+            and normalise_space(turn.get("text", ""))
+        ]
+        # Drop the first two greeting turns before ranking by length.
+        substantive = sorted(
+            turns[2:],
+            key=lambda turn: len(turn.get("text", "")),
+            reverse=True,
+        )[:2]
+        snippets = [
+            normalise_space(turn["text"])[:TIER4_TURN_CAP]
+            for turn in substantive
+        ]
+        if snippets:
+            notes.append(" …/ ".join(snippets))
+
+    return notes
+
+
+def build_dossier(
+    *,
+    topic: str,
+    eras: list[dict],
+    arcs: list[dict],
+    matches: list[dict],
+    uncommitted_sessions: list[dict] | None = None,
+    include_spine: bool = True,
+) -> tuple[str, list[str]]:
+    """Pack the fixed-budget dossier.
+
+    Returns (dossier_text, recalled_moment_ids). Every tier stops as soon
+    as the next item would exceed its cap; Tier 2 overflow spills into
+    Tier 3. Total output can never exceed 7,200 chars.
+    """
+    tokens = tokenize(topic)
+    recalled: list[str] = []
+
+    sections: list[str] = []
+
+    if include_spine:
+        sections.append(build_life_spine(eras, arcs))
+
+    tier2 = _Tier(TIER2_CAP, header="DEEP MATCHES:")
+    tier3 = _Tier(
+        TIER3_CAP,
+        header="ALREADY RECORDED (do not re-ask):",
+    )
+    tier2_overflow: list[dict] = []
+
+    for match in matches:
+        if match.get("id") in recalled:
+            continue
+        block = _moment_block(match)
+        if tier2.try_add(block):
+            recalled.append(match["id"])
+        else:
+            tier2_overflow.append(match)
+
+    for match in tier2_overflow:
+        line = _one_liner(match)
+        if not tier3.try_add(line):
+            break
+        recalled.append(match["id"])
+
+    if tier2.parts:
+        sections.append(tier2.text())
+    if tier3.parts:
+        sections.append(tier3.text())
+
+    tier4 = _Tier(TIER4_CAP, header="NOTES:")
+    hints = _glossary_hints(topic, tokens)
+    if hints:
+        tier4.try_add("HINTS: " + hints)
+    for note in _uncommitted_notes(uncommitted_sessions or []):
+        if not tier4.try_add(note):
+            break
+    if tier4.parts:
+        sections.append(tier4.text())
+
+    dossier = "\n\n".join(section for section in sections if section)
+    assert len(dossier) <= TOTAL_CAP, (
+        "dossier exceeded the 7,200-char ceiling"
+    )
+    return dossier, recalled
+
+
+def build_suggested_topics(bootstrap: dict) -> list[dict]:
+    """Deterministic 2D Era x Arc suggestions (zero LLM cost).
+
+    Deduplicates by target and returns the top 4-5 cards.
+    """
+    eras: list[dict] = sorted(
+        bootstrap.get("eras", []),
+        key=lambda era: (
+            era.get("start_year") is None,
+            era.get("start_year") or 0,
+        ),
+    )
+    arcs: list[dict] = bootstrap.get("arcs", [])
+    core_arcs = [
+        arc for arc in arcs if arc.get("kind") == "core"
+    ]
+    matrix = {
+        (cell["era_id"], cell["arc_id"]): cell["moment_count"]
+        for cell in bootstrap.get("era_arc_matrix", [])
+    }
+    thin_stubs: list[dict] = bootstrap.get("thin_stubs", [])
+    recent_sessions: list[dict] = bootstrap.get("recent_sessions", [])
+    era_by_id = {era["id"]: era for era in eras}
+    arc_by_id = {arc["id"]: arc for arc in arcs}
+
+    cards: list[dict] = []
+    seen: set[tuple] = set()
+
+    def add(kind: str, title: str, prompt: str, **target) -> None:
+        key = (target.get("era_id"), target.get("arc_id"),
+               target.get("moment_id"))
+        if key in seen or not title:
+            return
+        seen.add(key)
+        cards.append({
+            "kind": kind,
+            "title": title,
+            "prompt": prompt,
+            **target,
+        })
+
+    # 1. Unexplored Era (chronological): pending with 0 moments.
+    for era in eras:
+        if era.get("baseline_status") == "pending" \
+                and not era.get("moment_count"):
+            span = (
+                f" ({era['start_year']}–{era['end_year']})"
+                if era.get("start_year") and era.get("end_year")
+                else ""
+            )
+            add(
+                "era",
+                f"Sketch {era['title']}{span}",
+                "Open a fresh session into a life chapter with nothing "
+                "recorded yet.",
+                era_id=era["id"],
+            )
+            break
+
+    # 2. 2D Era x Arc blind spot: active era missing a whole core arc.
+    for era in eras:
+        if era.get("baseline_status") not in ("pending", "baselined"):
+            continue
+        if not era.get("moment_count"):
+            continue
+        for arc in core_arcs:
+            if not matrix.get((era["id"], arc["id"])):
+                add(
+                    "era_arc",
+                    f"Explore {arc['title']} during {era['title']}",
+                    "Fill a blind spot where a whole storyline is "
+                    "missing from an active chapter.",
+                    era_id=era["id"],
+                    arc_id=arc["id"],
+                )
+                break
+        if len(cards) >= 2:
+            break
+
+    # 3. Thin stub follow-up.
+    if thin_stubs:
+        stub = min(
+            thin_stubs,
+            key=lambda row: len(row.get("body", "")),
+        )
+        add(
+            "moment",
+            f"Flesh out: {stub['title']}",
+            "A recorded memory is still a stub — expand it with the "
+            "scene around it.",
+            moment_id=stub["id"],
+        )
+
+    # 4. Lightest core arc (tie-broken by oldest last_moment_at).
+    if core_arcs:
+        lightest = min(
+            core_arcs,
+            key=lambda arc: (
+                arc.get("moment_count", 0),
+                arc.get("last_moment_at") or "",
+            ),
+        )
+        add(
+            "arc",
+            f"Explore {lightest['title']}",
+            "The quietest storyline in the archive so far.",
+            arc_id=lightest["id"],
+        )
+
+    # 5. Recent momentum: most recent session's focus target.
+    for session in sorted(
+        recent_sessions,
+        key=lambda row: str(row.get("ended_at") or ""),
+        reverse=True,
+    ):
+        if session.get("status") != "committed":
+            continue
+        era = era_by_id.get(session.get("focus_era_id"))
+        arc = arc_by_id.get(session.get("focus_arc_id"))
+        if arc:
+            label = (
+                f"{arc['title']} in {era['title']}"
+                if era else arc["title"]
+            )
+            add(
+                "continue",
+                f"Continue: {label}",
+                "Pick up the storyline from the last committed session.",
+                era_id=session.get("focus_era_id"),
+                arc_id=session.get("focus_arc_id"),
+            )
+        elif era:
+            add(
+                "continue",
+                f"Continue: {era['title']}",
+                "Pick up the chapter from the last committed session.",
+                era_id=session.get("focus_era_id"),
+            )
+        break
+
+    return cards[:5]
+
+
+def replay_turns_block(recent_turns: list[dict]) -> str:
+    """Format the last 6-8 local turns for a reconnect continuation."""
+    lines = []
+    for turn in recent_turns:
+        speaker = (
+            "Matt"
+            if turn.get("speaker") == "user"
+            else "Rubi"
+        )
+        text = normalise_space(turn.get("text", ""))
+        if text:
+            marker = " (interrupted)" if turn.get("stopped_early") else ""
+            lines.append(f"{speaker}:{marker} {text}")
+    return "\n".join(lines)

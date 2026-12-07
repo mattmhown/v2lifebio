@@ -1,0 +1,1136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, viewport-fit=cover"
+  >
+
+  <meta name="theme-color" content="#090C0E">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta
+    name="apple-mobile-web-app-status-bar-style"
+    content="black-translucent"
+  >
+
+  <title>Life Bio</title>
+
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" href="./assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap"
+    rel="stylesheet"
+  >
+
+  <link rel="stylesheet" href="./styles.css">
+
+  <script src="./vendor/vue.global.prod.js"></script>
+</head>
+
+<body>
+  <div id="app" v-cloak>
+    <section v-if="!ready" class="splash">
+      <div class="splash-mark">LIFE BIO<span>.</span></div>
+      <div class="eyebrow">PRIVATE LIFE ARCHIVE</div>
+
+      <div v-if="!bootError" class="splash-loading">
+        <span class="spinner"></span>
+        <span>Opening your archive</span>
+      </div>
+
+      <div v-else class="splash-error">
+        <p>{{ bootError }}</p>
+        <button class="btn btn-brass" @click="loadBootstrap">
+          Try again
+        </button>
+      </div>
+    </section>
+
+    <template v-else>
+      <header v-if="!capture" class="topbar">
+        <button class="brand" @click="setView('home')" aria-label="Life Story home">
+          <span class="brand-word">LIFE BIO<span>.</span></span>
+          <span class="brand-sub">PRIVATE ARCHIVE</span>
+        </button>
+
+        <div class="topbar-right">
+          <span class="vault-pill">
+            <span class="vault-dot" aria-hidden="true"></span>
+            <span class="vault-icon" v-html="icon('lock')"></span>
+            <span class="vault-text">
+              Private<span class="vault-extended"> · Local Safe</span>
+            </span>
+          </span>
+
+          <button
+            class="icon-button"
+            @click="loadBootstrap"
+            :disabled="refreshing"
+            aria-label="Refresh archive"
+            title="Refresh archive"
+          >
+            <span class="cue-icon" :class="{ spinning: refreshing }" v-html="icon('refresh')"></span>
+          </button>
+        </div>
+      </header>
+
+      <nav v-if="!capture" class="desktop-rail" aria-label="Primary navigation">
+        <button
+          v-for="item in navigation"
+          :key="item.id"
+          class="rail-item"
+          :class="{ active: view === item.id }"
+          @click="setView(item.id)"
+        >
+          <span class="rail-glyph" v-html="item.icon"></span>
+          <span>{{ item.short }}</span>
+        </button>
+      </nav>
+
+      <main class="app-main" :class="{ 'capture-open': Boolean(capture) }">
+        <div v-if="toastState.message" class="notice-banner toast-banner" :class="'toast-' + toastState.kind">
+          <div class="notice-copy">
+            <strong>{{ toastState.message }}</strong>
+          </div>
+        </div>
+
+        <section v-if="updateAvailable" class="notice-banner update-banner">
+          <div class="notice-copy">
+            <strong>New version ready</strong>
+            <p>Activate after saving any active session.</p>
+          </div>
+          <button
+            class="btn btn-brass btn-small"
+            :disabled="Boolean(capture)"
+            @click="activateUpdate"
+          >
+            Reload &amp; update
+          </button>
+        </section>
+
+        <section
+          v-if="recovery && !capture && view !== 'summary'"
+          class="notice-banner recovery-banner"
+        >
+          <div class="notice-copy">
+            <div class="eyebrow amber-eyebrow">
+              <span class="cue-icon" v-html="icon('shieldCheck')"></span>
+              LOCAL RECOVERY READY
+            </div>
+            <strong>{{ recovery.turns.length }} unsaved turns preserved</strong>
+            <p>
+              {{ recovery.meta.mode === 'live' ? 'Live session' : 'Recording' }} from
+              {{ new Date(recovery.meta.started_at).toLocaleString() }}.
+            </p>
+          </div>
+          <div class="button-row">
+            <button class="btn btn-brass btn-small" :disabled="recoveryBusy" @click="resumeRecovery">
+              Reconnect &amp; continue
+            </button>
+            <button class="btn btn-ghost btn-small" :disabled="recoveryBusy" @click="discardRecovery">
+              Discard
+            </button>
+          </div>
+        </section>
+
+        <!-- ============================================ HOME -->
+
+        <section v-if="view === 'home'" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">THE RIVER ARCHIVE</div>
+              <h1>Good to see you, {{ greetingName }}.</h1>
+              <p class="lede">Ten honest minutes keeps the story moving.</p>
+            </div>
+          </div>
+
+          <section class="content-section">
+            <div class="lobby-grid">
+              <article class="card-25d lobby-card">
+                <div class="eyebrow">SMART TOPIC LOBBY</div>
+                <h2>Talk it through with Rubi</h2>
+                <p>Rubi listens, grounds herself in your archive, and asks one question at a time.</p>
+                <button class="btn btn-brass" @click="setView('live')">
+                  <span class="rail-glyph" v-html="icon('live')"></span>
+                  Enter the lobby
+                </button>
+              </article>
+
+              <article class="card-25d lobby-card">
+                <div class="eyebrow">RECORD SOLO</div>
+                <h2>Pure transcription</h2>
+                <p>Ten quiet minutes of raw dictation. No agent replies, just your words.</p>
+                <button class="btn btn-ghost" @click="setView('record')">
+                  <span class="rail-glyph" v-html="icon('record')"></span>
+                  Open the recorder
+                </button>
+              </article>
+            </div>
+          </section>
+
+          <section class="content-section">
+            <h2 class="form-section-heading">Suggested topics</h2>
+            <div v-if="!bootstrap.suggested_topics.length" class="empty-inline">
+              Start your first session and topics will surface here.
+            </div>
+            <div v-else class="topic-row">
+              <button
+                v-for="topic in bootstrap.suggested_topics"
+                :key="topic.title"
+                class="card-25d topic-card"
+                @click="lobbyStartFromTopic(topic.title)"
+              >
+                <strong>{{ topic.title }}</strong>
+                <span class="topic-why">{{ topic.why }}</span>
+              </button>
+            </div>
+          </section>
+
+          <section class="content-section">
+            <h2 class="form-section-heading">Thin places in the archive</h2>
+            <div v-if="!bootstrap.thin_stubs.length" class="empty-inline">
+              Nothing is thin right now.
+            </div>
+            <ul v-else class="anchor-list">
+              <li v-for="stub in bootstrap.thin_stubs" :key="stub.id" class="turn-note">
+                <strong>{{ stub.title }}</strong>
+                <span v-if="stub.date_text">{{ stub.date_text }}</span>
+                <p>{{ stub.body }}</p>
+              </li>
+            </ul>
+          </section>
+        </section>
+
+        <!-- ============================================ LOBBY / LIVE -->
+
+        <section v-if="view === 'live' && !capture" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">SMART TOPIC LOBBY</div>
+              <h1>What are we talking about?</h1>
+              <p class="lede">Choose open conversation or point Rubi at a topic.</p>
+            </div>
+            <span class="duration-pill">10 MIN MAX</span>
+          </div>
+
+          <section class="form-card studio-card">
+            <div class="segment-track">
+              <button
+                class="segment-key"
+                :class="{ active: lobby.openEnded }"
+                @click="lobby.openEnded = true"
+              >Open conversation</button>
+              <button
+                class="segment-key"
+                :class="{ active: !lobby.openEnded }"
+                @click="lobby.openEnded = false"
+              >Aim at a topic</button>
+            </div>
+
+            <template v-if="!lobby.openEnded">
+              <h2 class="form-section-heading">Topic</h2>
+              <label class="field full">
+                <span>What should Rubi ask about?</span>
+                <input
+                  v-model="lobby.topicDirective"
+                  type="text"
+                  placeholder="The apprenticeship at Schneider Electric"
+                >
+              </label>
+
+              <h2 class="form-section-heading">Narrow it (optional)</h2>
+              <div class="field-row">
+                <label class="field">
+                  <span>Era</span>
+                  <select v-model="lobby.eraId">
+                    <option value="">Any era</option>
+                    <option v-for="era in bootstrap.eras" :key="era.id" :value="era.id">
+                      {{ era.title }}
+                    </option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Storyline</span>
+                  <select v-model="lobby.arcId">
+                    <option value="">Any storyline</option>
+                    <option v-for="arc in activeArcs" :key="arc.id" :value="arc.id">
+                      {{ arc.title }}
+                    </option>
+                  </select>
+                </label>
+              </div>
+            </template>
+
+            <div class="button-row">
+              <button class="btn btn-brass" :disabled="!lobbyTargetsChosen()" @click="startLiveSession">
+                <span class="rail-glyph" v-html="icon('mic')"></span>
+                Start the listening room
+              </button>
+            </div>
+          </section>
+        </section>
+
+        <section v-if="view === 'live' && capture && capture.mode === 'live'" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">LISTENING ROOM</div>
+              <h1>{{ capture.topicDirective || 'Open conversation' }}</h1>
+            </div>
+            <span class="duration-pill" :class="durationTone">
+              {{ timerFrozen ? 'PAUSED ' : '' }}{{ durationLabel }}
+            </span>
+          </div>
+
+          <section class="capture-console card-25d">
+            <div class="capture-status">
+              <span class="cue-icon" :class="{ spinning: capture.phase === 'connecting' }" v-html="icon('live')"></span>
+              <span class="status-pill" :class="'session-' + capture.phase">{{ capture.phase }}</span>
+              <p>{{ capture.status }}</p>
+            </div>
+
+            <div v-if="capture.partial" class="turn-note user partial">
+              <strong>YOU</strong>
+              {{ capture.partial }}
+            </div>
+
+            <div v-if="capture.caption" class="turn-note assistant caption">
+              <strong>RUBI</strong>
+              {{ capture.caption }}
+            </div>
+
+            <div v-if="capture.transcript.length" class="turn-list">
+              <div
+                v-for="turn in capture.transcript"
+                :key="turn.seq"
+                class="turn-note"
+                :class="[turn.speaker, { stopped: turn.stopped_early }]"
+              >
+                <strong>{{ turnSpeakerLabel(turn.speaker) }}</strong>
+                {{ turn.text }}
+                <span v-if="turn.stopped_early" class="eyebrow">INTERRUPTED</span>
+              </div>
+            </div>
+            <div v-else class="empty-inline">
+              {{ capture.reconnecting ? 'Pick up where you left off.' : 'Say hello and start talking.' }}
+            </div>
+
+            <div class="button-row capture-actions">
+              <button
+                v-if="capture.mode === 'live'"
+                class="btn btn-danger"
+                @click="interruptRubi"
+              >
+                <span class="rail-glyph" v-html="icon('hand')"></span>
+                Interrupt Rubi
+              </button>
+              <button class="btn btn-brass" :disabled="capture.finishing" @click="finishCapture">
+                <span class="rail-glyph" v-html="icon('stopSquare')"></span>
+                Finish &amp; save
+              </button>
+            </div>
+
+            <label class="toggle-row" v-if="capture.mode === 'live'">
+              <input type="checkbox" :checked="bargeIn" @change="toggleBargeIn">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>Hands-free barge-in (headphones)</span>
+            </label>
+          </section>
+
+          <section v-if="capture.phase === 'dropped'" class="notice-banner recovery-banner">
+            <div class="notice-copy">
+              <div class="eyebrow amber-eyebrow">
+                <span class="cue-icon" v-html="icon('shieldCheck')"></span>
+                CONNECTION DROPPED
+              </div>
+              <strong>{{ captureTurnCount }} turns preserved locally</strong>
+              <p>The 10-minute timer is frozen. Nothing is lost.</p>
+            </div>
+            <div class="button-row">
+              <button class="btn btn-brass btn-small" @click="reconnectCapture">
+                Reconnect &amp; continue
+              </button>
+              <button class="btn btn-ghost btn-small" :disabled="capture.finishing" @click="finishCapture">
+                Finish &amp; save now
+              </button>
+            </div>
+          </section>
+        </section>
+
+        <!-- ============================================ RECORD -->
+
+        <section v-if="view === 'record' && !capture" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">RECORD SOLO</div>
+              <h1>Ten quiet minutes</h1>
+              <p class="lede">Pure transcription. Rubi will not interrupt you.</p>
+            </div>
+            <span class="duration-pill">TRANSCRIPT ONLY</span>
+          </div>
+
+          <section class="form-card studio-card">
+            <label class="field full">
+              <span>Optional prompt for the transcript header</span>
+              <input
+                v-model="lobby.topicDirective"
+                type="text"
+                placeholder="Free-form reminiscing about Nana's house"
+              >
+            </label>
+
+            <div class="button-row">
+              <button class="btn btn-brass" @click="startRecordSession">
+                <span class="rail-glyph" v-html="icon('record')"></span>
+                Start recording
+              </button>
+            </div>
+          </section>
+        </section>
+
+        <section v-if="view === 'record' && capture && capture.mode === 'record'" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">RECORDING</div>
+              <h1>{{ capture.topicDirective || 'Recording' }}</h1>
+            </div>
+            <span class="duration-pill" :class="durationTone">{{ durationLabel }}</span>
+          </div>
+
+          <section class="capture-console card-25d">
+            <div class="capture-status">
+              <span class="cue-icon" :class="{ spinning: capture.phase === 'connecting' }" v-html="icon('record')"></span>
+              <span class="status-pill" :class="'session-' + capture.phase">{{ capture.phase }}</span>
+              <p>{{ capture.status }}</p>
+            </div>
+
+            <div v-if="capture.partial" class="turn-note user partial">
+              <strong>YOU</strong>
+              {{ capture.partial }}
+            </div>
+
+            <div v-if="capture.transcript.length" class="turn-list">
+              <div
+                v-for="turn in capture.transcript"
+                :key="turn.seq"
+                class="turn-note user"
+              >
+                <strong>YOU</strong>
+                {{ turn.text }}
+              </div>
+            </div>
+            <div v-else class="empty-inline">Speak whenever you are ready.</div>
+
+            <div class="button-row capture-actions">
+              <button class="btn btn-brass" :disabled="capture.finishing" @click="finishCapture">
+                <span class="rail-glyph" v-html="icon('stopSquare')"></span>
+                Finish &amp; save
+              </button>
+            </div>
+          </section>
+        </section>
+
+        <!-- ============================================ ATLAS -->
+
+        <section v-if="view === 'atlas'" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">2D ATLAS</div>
+              <h1>Eras × Storylines</h1>
+              <p class="lede">Where the recorded moments sit across your life.</p>
+            </div>
+            <div class="heading-actions">
+              <button class="btn btn-ghost btn-small" @click="openArcForm()">
+                <span class="rail-glyph" v-html="icon('plus')"></span>
+                New storyline
+              </button>
+            </div>
+          </div>
+
+          <section class="content-section">
+            <div class="atlas-matrix card-25d" role="table" aria-label="Moments per era and storyline">
+              <div class="atlas-row atlas-header" role="row">
+                <div class="atlas-era-label" role="columnheader">ERA</div>
+                <div
+                  v-for="arc in activeArcs"
+                  :key="arc.id"
+                  class="atlas-arc-label"
+                  role="columnheader"
+                  :title="arc.title"
+                >
+                  {{ arc.title }}
+                </div>
+              </div>
+              <div
+                v-for="row in matrixCells"
+                :key="row.era.id"
+                class="atlas-row"
+                role="row"
+              >
+                <div class="atlas-era-label" role="rowheader">
+                  <strong>{{ row.era.title }}</strong>
+                  <span class="eyebrow">
+                    {{ row.era.start_year }}–{{ row.era.end_year }}
+                  </span>
+                </div>
+                <div
+                  v-for="cell in row.cells"
+                  :key="cell.arc.id"
+                  class="atlas-cell"
+                  :class="{ filled: cell.count > 0, turning: cell.count > 2 }"
+                  role="cell"
+                  :title="row.era.title + ' × ' + cell.arc.title + ': ' + cell.count"
+                >
+                  {{ cell.count || '' }}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="content-section">
+            <h2 class="form-section-heading">Storyline arcs</h2>
+            <ul class="arc-admin-list">
+              <li v-for="arc in storylineArcs" :key="arc.id" class="card-25d arc-admin-row">
+                <div>
+                  <strong class="arc-badge">{{ arc.title }}</strong>
+                  <span v-if="arc.start_year || arc.end_year" class="eyebrow">
+                    {{ arc.start_year || '?' }}–{{ arc.end_year || '?' }}
+                  </span>
+                </div>
+                <div class="heading-actions">
+                  <button class="icon-button" @click="openArcForm(arc)" aria-label="Edit storyline">
+                    <span class="cue-icon" v-html="icon('edit')"></span>
+                  </button>
+                  <button class="icon-button" @click="deleteArc(arc)" aria-label="Delete storyline">
+                    <span class="cue-icon" v-html="icon('trash')"></span>
+                  </button>
+                </div>
+              </li>
+            </ul>
+            <div v-if="!storylineArcs.length" class="empty-inline">
+              No storylines yet. Core arcs are permanent; storylines are yours to shape.
+            </div>
+          </section>
+
+          <section class="content-section">
+            <h2 class="form-section-heading">Core arcs (fixed)</h2>
+            <div class="arc-badge-row">
+              <span v-for="arc in coreArcs" :key="arc.id" class="arc-badge core">{{ arc.title }}</span>
+            </div>
+          </section>
+
+          <section class="content-section">
+            <h2 class="form-section-heading">Era baselines</h2>
+            <ul class="arc-admin-list">
+              <li v-for="era in bootstrap.eras" :key="era.id" class="card-25d arc-admin-row">
+                <div>
+                  <strong>{{ era.title }}</strong>
+                  <span class="eyebrow">{{ era.start_year }}–{{ era.end_year }}</span>
+                  <span class="status-pill" :class="'baseline-' + era.baseline_status">
+                    {{ era.baseline_status }}
+                  </span>
+                </div>
+                <div class="button-row">
+                  <button class="btn btn-ghost btn-small" @click="setEraBaseline(era, 'baselined')">Baselined</button>
+                  <button class="btn btn-ghost btn-small" @click="setEraBaseline(era, 'skipped')">Skip</button>
+                  <button class="btn btn-ghost btn-small" @click="setEraBaseline(era, 'pending')">Reset</button>
+                </div>
+              </li>
+            </ul>
+          </section>
+        </section>
+
+        <!-- ============================================ SEARCH -->
+
+        <section v-if="view === 'search'" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">SEARCH THE ARCHIVE</div>
+              <h1>Find a moment</h1>
+            </div>
+          </div>
+
+          <section class="form-card studio-card">
+            <label class="field full">
+              <span>Search words (fuzzy — typos forgiven)</span>
+              <input
+                v-model="searchQuery"
+                type="search"
+                placeholder="Nana's kitchen, Churnside, apprenticeship…"
+                @keydown.enter="runSearch"
+              >
+            </label>
+
+            <h2 class="form-section-heading">Storylines</h2>
+            <div class="arc-badge-row">
+              <button
+                class="arc-badge"
+                :class="{ active: searchArcId === '' }"
+                @click="searchArcId = ''"
+              >All</button>
+              <button
+                v-for="arc in activeArcs"
+                :key="arc.id"
+                class="arc-badge"
+                :class="{ active: searchArcId === arc.id }"
+                @click="searchArcId = arc.id"
+              >{{ arc.title }}</button>
+            </div>
+
+            <label class="toggle-row">
+              <input type="checkbox" v-model="searchTurningOnly">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>Turning points only</span>
+            </label>
+
+            <div class="button-row">
+              <button class="btn btn-brass" :disabled="searchBusy" @click="runSearch">
+                <span class="rail-glyph" v-html="icon('search')"></span>
+                Search
+              </button>
+            </div>
+          </section>
+
+          <section class="content-section">
+            <div v-if="searchBusy" class="loading-line">Searching…</div>
+            <div
+              v-else-if="searchSearched && !searchResults.length"
+              class="empty-state card-25d"
+            >
+              <p>Nothing matched. Try fewer words.</p>
+            </div>
+            <ul v-else-if="searchResults.length" class="moment-list">
+              <li
+                v-for="moment in searchResults"
+                :key="moment.id"
+                class="card-25d moment-card"
+              >
+                <div class="moment-head">
+                  <strong>{{ moment.title }}</strong>
+                  <span v-if="moment.is_turning_point" class="turning-pill" v-html="icon('turning_point')"></span>
+                </div>
+                <p class="moment-meta">
+                  <span v-if="moment.date_text">{{ moment.date_text }}</span>
+                  <span v-for="arc in moment.arcs" :key="arc.id" class="arc-badge mini">{{ arc.title }}</span>
+                </p>
+                <p class="moment-body">{{ moment.body }}</p>
+                <div class="heading-actions">
+                  <button class="btn btn-ghost btn-small" @click="openMomentEditor(moment.id)">
+                    <span class="rail-glyph" v-html="icon('edit')"></span>
+                    Edit
+                  </button>
+                </div>
+              </li>
+            </ul>
+          </section>
+        </section>
+
+        <!-- ============================================ PROOFING -->
+
+        <section v-if="view === 'proofing'" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">PROOFING STUDIO</div>
+              <h1>Sessions awaiting your eye</h1>
+              <p class="lede">Nothing enters the autobiography unproofed.</p>
+            </div>
+          </div>
+
+          <section class="content-section">
+            <div v-if="!proofingSessions.length" class="empty-state card-25d">
+              <p>Every session is proofed. Record a new one.</p>
+            </div>
+            <ul v-else class="session-list">
+              <li
+                v-for="session in proofingSessions"
+                :key="session.id"
+                class="card-25d session-row"
+              >
+                <div class="session-copy">
+                  <strong>{{ session.topic_directive || 'Open conversation' }}</strong>
+                  <span class="summary-meta">
+                    {{ new Date(session.started_at).toLocaleString() }}
+                    · {{ session.turn_count }} turns
+                  </span>
+                  <p v-if="session.summary">{{ session.summary }}</p>
+                  <p v-if="session.process_error" class="error-note">{{ session.process_error }}</p>
+                </div>
+                <div class="heading-actions">
+                  <span class="status-pill" :class="'session-' + session.status">
+                    {{ statusLabel(session.status) }}
+                  </span>
+                  <button class="btn btn-brass btn-small" @click="openSummary(session.id, session.status === 'saved')">
+                    Proof
+                    <span class="rail-glyph" v-html="icon('chevronRight')"></span>
+                  </button>
+                </div>
+              </li>
+            </ul>
+          </section>
+        </section>
+
+        <!-- ============================================ SESSIONS -->
+
+        <section v-if="view === 'sessions'" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">SESSION LEDGER</div>
+              <h1>Every recording</h1>
+            </div>
+          </div>
+
+          <section class="content-section">
+            <div v-if="!bootstrap.recent_sessions.length" class="empty-inline">
+              No sessions yet.
+            </div>
+            <ul v-else class="session-list">
+              <li
+                v-for="session in bootstrap.recent_sessions"
+                :key="session.id"
+                class="card-25d session-row"
+              >
+                <div class="session-copy">
+                  <strong>{{ session.topic_directive || 'Open conversation' }}</strong>
+                  <span class="summary-meta">
+                    {{ session.mode }} · {{ new Date(session.started_at).toLocaleString() }}
+                    · {{ session.turn_count }} turns
+                  </span>
+                  <p v-if="session.summary">{{ session.summary }}</p>
+                </div>
+                <div class="heading-actions">
+                  <span class="status-pill" :class="'session-' + session.status">
+                    {{ statusLabel(session.status) }}
+                  </span>
+                  <button class="btn btn-ghost btn-small" @click="openSummary(session.id)">
+                    Open
+                  </button>
+                </div>
+              </li>
+            </ul>
+          </section>
+        </section>
+
+        <!-- ============================================ SUMMARY / PROOF DETAIL -->
+
+        <section v-if="view === 'summary' && session" class="page-stack">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">PROOFING STUDIO</div>
+              <h1>{{ session.topic_directive || 'Open conversation' }}</h1>
+            </div>
+            <div class="heading-actions">
+              <span class="status-pill" :class="'session-' + session.status">
+                {{ statusLabel(session.status) }}
+              </span>
+              <button class="icon-button" @click="closeSummary" aria-label="Back to proofing">
+                <span class="cue-icon" v-html="icon('close')"></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="summary-meta card-25d">
+            <span>{{ new Date(session.started_at).toLocaleString() }}</span>
+            <span>{{ session.mode }}</span>
+            <span>{{ (session.transcript || []).length }} turns</span>
+            <span v-if="session.focus_era_id">{{ eraTitle(session.focus_era_id) }}</span>
+          </div>
+
+          <div
+            v-if="session.status === 'saved' && summaryPoll"
+            class="processing-panel card-25d"
+          >
+            <span class="spinner"></span>
+            <span>Extracting moments — usually under a minute.</span>
+          </div>
+
+          <div v-if="session.status === 'failed'" class="error-panel card-25d">
+            <strong>Extraction failed</strong>
+            <p>{{ session.process_error }}</p>
+            <div class="button-row">
+              <button class="btn btn-brass btn-small" :disabled="sessionBusy" @click="processSession">
+                Try again
+              </button>
+              <button class="btn btn-ghost btn-small" :disabled="sessionBusy" @click="discardSession">
+                Discard extraction
+              </button>
+            </div>
+          </div>
+
+          <div class="segment-track summary-tabs">
+            <button
+              class="segment-key"
+              :class="{ active: summaryTab === 'proof' }"
+              @click="summaryTab = 'proof'"
+            >Proof moments</button>
+            <button
+              class="segment-key"
+              :class="{ active: summaryTab === 'transcript' }"
+              @click="summaryTab = 'transcript'"
+            >Raw transcript</button>
+          </div>
+
+          <template v-if="summaryTab === 'transcript'">
+            <section class="content-section">
+              <div class="turn-list card-25d">
+                <div
+                  v-for="turn in session.transcript"
+                  :key="turn.i"
+                  class="turn-note"
+                  :class="[turn.speaker, { stopped: turn.stopped_early }]"
+                >
+                  <strong>{{ turnSpeakerLabel(turn.speaker) }}</strong>
+                  {{ turn.text }}
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <template v-if="summaryTab === 'proof'">
+            <section v-if="session.status === 'saved' && !summaryDraft" class="content-section">
+              <div class="empty-state card-25d">
+                <p>This transcript has not been extracted yet.</p>
+                <button class="btn btn-brass" :disabled="sessionBusy" @click="processSession">
+                  Run extraction
+                </button>
+              </div>
+            </section>
+
+            <template v-if="summaryDraft">
+              <section class="form-card studio-card">
+                <h2 class="form-section-heading">Session summary</h2>
+                <label class="field full">
+                  <span>One or two sentences</span>
+                  <textarea v-model="summaryDraft.summary" rows="3"></textarea>
+                </label>
+              </section>
+
+              <section
+                v-if="summaryDraft.era_proposals && summaryDraft.era_proposals.length"
+                class="form-card studio-card"
+              >
+                <h2 class="form-section-heading">New eras proposed</h2>
+                <p class="empty-inline">
+                  Live eras are contiguous; the extractor proposes new ones only when the
+                  story truly overflows. They are created on commit.
+                </p>
+                <ul class="anchor-list">
+                  <li v-for="proposal in summaryDraft.era_proposals" :key="proposal.temp_id" class="turn-note">
+                    <strong>{{ proposal.title }}</strong>
+                    <span class="eyebrow">
+                      {{ proposal.start_year || '?' }}–{{ proposal.end_year || '?' }}
+                    </span>
+                    <p>{{ proposal.description }}</p>
+                  </li>
+                </ul>
+              </section>
+
+              <section
+                v-for="(moment, momentIndex) in summaryDraft.moments"
+                :key="momentIndex"
+                class="form-card studio-card draft-moment"
+              >
+                <div class="moment-head">
+                  <h2 class="form-section-heading">Moment {{ momentIndex + 1 }}</h2>
+                  <div class="heading-actions">
+                    <label class="toggle-row">
+                      <input
+                        type="checkbox"
+                        :checked="moment.is_turning_point"
+                        @change="moment.is_turning_point = !moment.is_turning_point"
+                      >
+                      <span class="toggle-track" aria-hidden="true"></span>
+                      <span class="turning-pill small" v-html="icon('turning_point')"></span>
+                      <span>Turning point</span>
+                    </label>
+                    <button class="icon-button" @click="dropDraftMoment(momentIndex)" aria-label="Drop moment">
+                      <span class="cue-icon" v-html="icon('trash')"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <label class="field full">
+                  <span>Title</span>
+                  <input v-model="moment.title" type="text">
+                </label>
+
+                <label class="field full">
+                  <span>First-person body</span>
+                  <textarea v-model="moment.body" rows="6"></textarea>
+                </label>
+
+                <div class="field-row">
+                  <label class="field">
+                    <span>Date text</span>
+                    <input v-model="moment.date_text" type="text" placeholder="Summer 2006">
+                  </label>
+                  <label class="field">
+                    <span>Year start</span>
+                    <input v-model="moment.year_start" type="number" inputmode="numeric">
+                  </label>
+                  <label class="field">
+                    <span>Year end</span>
+                    <input v-model="moment.year_end" type="number" inputmode="numeric">
+                  </label>
+                </div>
+
+                <h2 class="form-section-heading">Eras</h2>
+                <div class="arc-badge-row">
+                  <button
+                    v-for="era in bootstrap.eras"
+                    :key="era.id"
+                    class="arc-badge"
+                    :class="{ active: moment.era_refs.includes(era.id) }"
+                    @click="toggleDraftMomentEra(momentIndex, era.id)"
+                  >{{ era.title }}</button>
+                </div>
+
+                <h2 class="form-section-heading">Storylines</h2>
+                <div class="arc-badge-row">
+                  <button
+                    v-for="arc in activeArcs"
+                    :key="arc.id"
+                    class="arc-badge"
+                    :class="{ active: moment.arc_refs.includes(arc.id) }"
+                    @click="toggleDraftMomentArc(momentIndex, arc.id)"
+                  >{{ arc.title }}</button>
+                </div>
+
+                <div class="field-row">
+                  <label class="field">
+                    <span>People (comma separated)</span>
+                    <input
+                      type="text"
+                      :value="(moment.people || []).join(', ')"
+                      @input="moment.people = $event.target.value.split(',').map((s) => s.trim()).filter(Boolean)"
+                    >
+                  </label>
+                  <label class="field">
+                    <span>Places (comma separated)</span>
+                    <input
+                      type="text"
+                      :value="(moment.places || []).join(', ')"
+                      @input="moment.places = $event.target.value.split(',').map((s) => s.trim()).filter(Boolean)"
+                    >
+                  </label>
+                  <label class="field">
+                    <span>Tags (comma separated)</span>
+                    <input
+                      type="text"
+                      :value="(moment.tags || []).join(', ')"
+                      @input="moment.tags = $event.target.value.split(',').map((s) => s.trim()).filter(Boolean)"
+                    >
+                  </label>
+                </div>
+
+                <h2 class="form-section-heading">Verbatim anchors</h2>
+                <div
+                  v-if="!moment.anchors || !moment.anchors.length"
+                  class="empty-inline"
+                >No anchors cited.</div>
+                <ul v-else class="anchor-list">
+                  <li
+                    v-for="(anchor, anchorIndex) in moment.anchors"
+                    :key="anchorIndex"
+                    class="turn-note anchor-item"
+                    :class="{ broken: !anchorVerified(anchor.quote, anchor.turn) }"
+                  >
+                    <div class="anchor-head">
+                      <span class="eyebrow">TURN {{ anchor.turn + 1 }}</span>
+                      <span
+                        class="anchor-verify"
+                        :class="anchorVerified(anchor.quote, anchor.turn) ? 'ok' : 'broken'"
+                      >
+                        <span v-html="icon(anchorVerified(anchor.quote, anchor.turn) ? 'check' : 'close')"></span>
+                        {{ anchorVerified(anchor.quote, anchor.turn) ? 'VERIFIED' : 'NOT FOUND' }}
+                      </span>
+                      <button
+                        class="icon-button"
+                        @click="removeDraftAnchor(momentIndex, anchorIndex)"
+                        aria-label="Remove anchor"
+                      >
+                        <span class="cue-icon" v-html="icon('close')"></span>
+                      </button>
+                    </div>
+                    <p class="anchor-quote">“{{ anchor.quote }}”</p>
+                    <p class="anchor-source">{{ anchorSource(anchor.turn) }}</p>
+                  </li>
+                </ul>
+              </section>
+
+              <div v-if="!summaryDraft.moments.length" class="empty-state card-25d">
+                <p>The extractor found no moments. Discard or re-run.</p>
+              </div>
+
+              <div class="button-row commit-row">
+                <button class="btn btn-brass" :disabled="sessionBusy" @click="commitSummary">
+                  <span class="rail-glyph" v-html="icon('check')"></span>
+                  Commit {{ (summaryDraft.moments || []).length }} moments
+                </button>
+                <button class="btn btn-ghost" :disabled="sessionBusy" @click="discardSession">
+                  Discard extraction
+                </button>
+              </div>
+            </template>
+          </template>
+        </section>
+
+        <!-- ============================================ MOMENT EDITOR -->
+
+        <section v-if="editingMoment" class="moment-editor-scrim" @click.self="closeMomentEditor">
+          <div class="form-card studio-card moment-editor card-25d">
+            <div class="moment-head">
+              <h2 class="form-section-heading">Edit moment</h2>
+              <button class="icon-button" @click="closeMomentEditor" aria-label="Close editor">
+                <span class="cue-icon" v-html="icon('close')"></span>
+              </button>
+            </div>
+
+            <label class="field full">
+              <span>Title</span>
+              <input v-model="editingMoment.title" type="text">
+            </label>
+
+            <label class="field full">
+              <span>First-person body</span>
+              <textarea v-model="editingMoment.body" rows="6"></textarea>
+            </label>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Date text</span>
+                <input v-model="editingMoment.date_text" type="text">
+              </label>
+              <label class="field">
+                <span>Year start</span>
+                <input v-model="editingMoment.year_start" type="number" inputmode="numeric">
+              </label>
+              <label class="field">
+                <span>Year end</span>
+                <input v-model="editingMoment.year_end" type="number" inputmode="numeric">
+              </label>
+            </div>
+
+            <label class="toggle-row">
+              <input
+                type="checkbox"
+                :checked="editingMoment.is_turning_point"
+                @change="toggleMomentTurningPoint"
+              >
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span class="turning-pill small" v-html="icon('turning_point')"></span>
+              <span>Turning point</span>
+            </label>
+
+            <h2 class="form-section-heading">Eras</h2>
+            <div class="arc-badge-row">
+              <button
+                v-for="era in bootstrap.eras"
+                :key="era.id"
+                class="arc-badge"
+                :class="{ active: (editingMoment.eras || []).some((e) => e.id === era.id) }"
+                @click="toggleMomentEra(era.id)"
+              >{{ era.title }}</button>
+            </div>
+
+            <h2 class="form-section-heading">Storylines</h2>
+            <div class="arc-badge-row">
+              <button
+                v-for="arc in activeArcs"
+                :key="arc.id"
+                class="arc-badge"
+                :class="{ active: (editingMoment.arcs || []).some((a) => a.id === arc.id) }"
+                @click="toggleMomentArc(arc.id)"
+              >{{ arc.title }}</button>
+            </div>
+
+            <div class="field-row">
+              <label class="field">
+                <span>People (comma separated)</span>
+                <input
+                  type="text"
+                  :value="(editingMoment.people || []).join(', ')"
+                  @input="editingMoment.people = $event.target.value.split(',').map((s) => s.trim()).filter(Boolean)"
+                >
+              </label>
+              <label class="field">
+                <span>Places (comma separated)</span>
+                <input
+                  type="text"
+                  :value="(editingMoment.places || []).join(', ')"
+                  @input="editingMoment.places = $event.target.value.split(',').map((s) => s.trim()).filter(Boolean)"
+                >
+              </label>
+              <label class="field">
+                <span>Tags (comma separated)</span>
+                <input
+                  type="text"
+                  :value="(editingMoment.tags || []).join(', ')"
+                  @input="editingMoment.tags = $event.target.value.split(',').map((s) => s.trim()).filter(Boolean)"
+                >
+              </label>
+            </div>
+
+            <h2 class="form-section-heading">Verbatim anchors</h2>
+            <ul class="anchor-list">
+              <li v-for="(anchor, index) in editingMoment.anchors" :key="index" class="turn-note">
+                <span class="eyebrow">TURN {{ anchor.turn + 1 }}</span>
+                <p class="anchor-quote">“{{ anchor.quote }}”</p>
+              </li>
+            </ul>
+
+            <div class="button-row">
+              <button class="btn btn-brass" :disabled="momentBusy" @click="saveMomentEdits">Save</button>
+              <button class="btn btn-ghost" :disabled="momentBusy" @click="deleteEditingMoment">
+                <span class="rail-glyph" v-html="icon('trash')"></span>
+                Delete moment
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============================================ ARC FORM -->
+
+        <section v-if="atlasForm.open" class="moment-editor-scrim" @click.self="closeArcForm">
+          <div class="form-card studio-card moment-editor card-25d">
+            <div class="moment-head">
+              <h2 class="form-section-heading">
+                {{ atlasForm.id ? 'Edit storyline' : 'New storyline' }}
+              </h2>
+              <button class="icon-button" @click="closeArcForm" aria-label="Close form">
+                <span class="cue-icon" v-html="icon('close')"></span>
+              </button>
+            </div>
+
+            <label class="field full">
+              <span>Title</span>
+              <input v-model="atlasForm.title" type="text" placeholder="Relationship with Nikki">
+            </label>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Start year</span>
+                <input v-model="atlasForm.startYear" type="number" inputmode="numeric">
+              </label>
+              <label class="field">
+                <span>End year</span>
+                <input v-model="atlasForm.endYear" type="number" inputmode="numeric">
+              </label>
+            </div>
+
+            <div class="button-row">
+              <button class="btn btn-brass" :disabled="atlasBusy" @click="saveArc">Save storyline</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </template>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

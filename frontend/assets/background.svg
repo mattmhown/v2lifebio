@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 1200" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#173d42"/>
+      <stop offset="0.46" stop-color="#0b292f"/>
+      <stop offset="1" stop-color="#041013"/>
+    </linearGradient>
+
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#8cd4ce" stop-opacity=".52"/>
+      <stop offset=".36" stop-color="#5eb7b6" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#4a9da2" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="ridge1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e4b4e"/>
+      <stop offset="1" stop-color="#0b252a"/>
+    </linearGradient>
+
+    <linearGradient id="ridge2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14373c"/>
+      <stop offset="1" stop-color="#071b20"/>
+    </linearGradient>
+
+    <filter id="grain">
+      <feTurbulence type="fractalNoise" baseFrequency=".68" numOctaves="3" seed="19"/>
+      <feColorMatrix values="1 0 0 0 0
+                             0 1 0 0 0
+                             0 0 1 0 0
+                             0 0 0 .06 0"/>
+    </filter>
+  </defs>
+
+  <rect width="1800" height="1200" fill="url(#sky)"/>
+  <ellipse cx="1320" cy="260" rx="650" ry="540" fill="url(#glow)"/>
+
+  <g fill="#c3e3db">
+    <circle cx="230" cy="170" r="1.4" opacity=".46"/>
+    <circle cx="390" cy="290" r="1" opacity=".32"/>
+    <circle cx="710" cy="120" r="1.2" opacity=".4"/>
+    <circle cx="980" cy="210" r="1" opacity=".28"/>
+    <circle cx="1470" cy="110" r="1.3" opacity=".4"/>
+    <circle cx="1610" cy="390" r="1" opacity=".3"/>
+    <circle cx="120" cy="430" r="1.1" opacity=".25"/>
+    <circle cx="570" cy="380" r="1" opacity=".25"/>
+  </g>
+
+  <path d="M0 760
+           C180 700 310 700 480 752
+           C650 805 760 690 940 706
+           C1100 720 1190 800 1360 730
+           C1530 660 1680 700 1800 742
+           L1800 1200H0Z"
+        fill="url(#ridge1)" opacity=".62"/>
+
+  <path d="M0 875
+           C190 806 350 858 540 840
+           C720 822 820 766 1020 820
+           C1200 870 1380 802 1540 824
+           C1650 840 1740 886 1800 900
+           L1800 1200H0Z"
+        fill="url(#ridge2)" opacity=".88"/>
+
+  <path d="M0 1000
+           C230 920 430 984 650 944
+           C860 906 1070 950 1240 934
+           C1450 914 1610 944 1800 1000
+           L1800 1200H0Z"
+        fill="#06171b"/>
+
+  <rect width="1800" height="1200" filter="url(#grain)" opacity=".42"/>
+</svg>
