@@ -35,6 +35,7 @@ export class MicCapture {
     this.stoppingTracks = false;
     this.outgoing = [];
     this.started = false;
+    this.wakeLock = null;
   }
 
   async start() {
@@ -52,6 +53,14 @@ export class MicCapture {
         autoGainControl: true,
       },
     });
+
+    // Keep the screen awake during capture (v1 parity). Ignored where
+    // unsupported; released in close().
+    try {
+      this.wakeLock = await navigator.wakeLock?.request('screen') || null;
+    } catch {
+      this.wakeLock = null;
+    }
 
     this.stream.getAudioTracks().forEach((track) => {
       track.addEventListener('ended', () => {
@@ -184,6 +193,9 @@ export class MicCapture {
     this.stoppingTracks = true;
     this.micOpen = false;
     this.outgoing = [];
+
+    try { this.wakeLock?.release(); } catch {}
+    this.wakeLock = null;
 
     (this.stream?.getAudioTracks() || []).forEach((track) => {
       try { track.stop(); } catch {}

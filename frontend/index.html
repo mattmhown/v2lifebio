@@ -184,7 +184,7 @@
                 v-for="topic in bootstrap.suggested_topics"
                 :key="topic.title"
                 class="card-25d topic-card"
-                @click="lobbyStartFromTopic(topic.title)"
+                @click="lobbyStartFromTopic(topic)"
               >
                 <strong>{{ topic.title }}</strong>
                 <span class="topic-why">{{ topic.why }}</span>
@@ -265,6 +265,20 @@
                   </select>
                 </label>
               </div>
+
+              <label class="field full">
+                <span>Specific moment</span>
+                <select v-model="lobby.momentId">
+                  <option value="">No specific moment</option>
+                  <option
+                    v-for="stub in bootstrap.thin_stubs"
+                    :key="stub.id"
+                    :value="stub.id"
+                  >
+                    {{ stub.title }}{{ stub.date_text ? ` — ${stub.date_text}` : '' }}
+                  </option>
+                </select>
+              </label>
             </template>
 
             <div class="button-row">

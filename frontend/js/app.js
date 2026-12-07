@@ -147,7 +147,7 @@ Vue.createApp({
         thin_stubs: [],
         suggested_topics: [],
       },
-      ownerName: 'Matt',
+      ownerName: '',
 
       updateAvailable: false,
       updateRegistration: null,
@@ -190,6 +190,7 @@ Vue.createApp({
       summaryDraft: null,
       summaryTab: 'proof',
       summaryPoll: null,
+      summaryPollFails: 0,
     };
   },
 
@@ -285,6 +286,7 @@ Vue.createApp({
 
     window.addEventListener('pagehide', () => this.handlePageHide());
     window.addEventListener('beforeunload', () => this.handlePageHide());
+    window.addEventListener('pageshow', () => this.handlePageShow());
   },
 
   methods: {
@@ -358,6 +360,8 @@ Vue.createApp({
     },
 
     async startLiveSession() {
+      if (this.capture) return;
+
       const body = this.lobbyBody();
 
       if (this.lobby.openEnded) {
@@ -434,6 +438,7 @@ Vue.createApp({
         instructions: prepared.instructions,
         tools: prepared.tools || [],
         keyterms: KEYTERMS,
+        startSeq: recentTurns.length,
         bargeIn: this.bargeIn,
         onUserPartial: (text) => {
           if (this.capture === capture) capture.partial = text;
@@ -491,6 +496,8 @@ Vue.createApp({
     },
 
     async startRecordSession() {
+      if (this.capture) return;
+
       const body = {
         topic_directive: normaliseSpace(this.lobby.topicDirective),
         era_id: this.lobby.eraId || null,
@@ -641,6 +648,19 @@ Vue.createApp({
       this.persistTimerCheckpoint();
     },
 
+    /* If the socket survived short backgrounding (iOS fires pagehide but
+     * keeps the WebSocket alive), resume the frozen countdown instead of
+     * leaving the timer stuck at the checkpoint. */
+    handlePageShow() {
+      const capture = this.capture;
+
+      if (!capture || capture.finishing) return;
+      if (capture.phase !== 'active') return;
+
+      this.timerFrozen = false;
+      this.startCountdown();
+    },
+
     persistTimerCheckpoint() {
       const capture = this.capture;
 
@@ -676,8 +696,9 @@ Vue.createApp({
     async reconnectCapture() {
       const capture = this.capture;
 
-      if (!capture || capture.finishing) return;
+      if (!capture || capture.finishing || capture.reconnecting) return;
 
+      capture.reconnecting = true;
       capture.status = 'Minting a fresh voice connection…';
       capture.statusKind = 'idle';
 
@@ -730,6 +751,8 @@ Vue.createApp({
         this.toast(error.message, 'error');
         capture.status = 'Reconnect failed. Finish & Save Now keeps every turn.';
         capture.statusKind = 'error';
+      } finally {
+        capture.reconnecting = false;
       }
     },
 
@@ -1200,6 +1223,7 @@ Vue.createApp({
       const session = this.session;
 
       if (!session || session.status === 'committed') return;
+      if (this.sessionBusy) return;
 
       this.sessionBusy = true;
 
@@ -1223,6 +1247,7 @@ Vue.createApp({
             `/v1/sessions/${encodeURIComponent(this.session.id)}`,
           );
 
+          this.summaryPollFails = 0;
           this.session = fresh;
 
           if (fresh.status === 'extracted') {
@@ -1237,7 +1262,15 @@ Vue.createApp({
             this.pollSummary();
           }
         } catch {
-          this.pollSummary();
+          this.summaryPollFails += 1;
+          if (this.summaryPollFails <= 10) {
+            this.pollSummary();
+          } else {
+            this.toast(
+              'Lost contact with the server. Refresh to retry.',
+              'error',
+            );
+          }
         }
       }, 3000);
     },
@@ -1371,13 +1404,15 @@ Vue.createApp({
       return speaker === 'user' ? 'YOU' : 'RUBI';
     },
 
-    lobbyStartFromTopic(topic) {
+    lobbyStartFromTopic(card) {
+      const target = typeof card === 'string' ? { title: card } : card;
+
       this.lobby = {
         openEnded: false,
-        topicDirective: topic,
-        eraId: '',
-        arcId: '',
-        momentId: '',
+        topicDirective: target.title || '',
+        eraId: target.era_id || '',
+        arcId: target.arc_id || '',
+        momentId: target.moment_id || '',
       };
       this.setView('live');
     },

@@ -60,6 +60,7 @@ export class GrokLive {
     instructions,
     tools = [],
     keyterms = [],
+    startSeq = 0,
     bargeIn = false,
     onUserPartial,
     onUserTurn,
@@ -98,12 +99,13 @@ export class GrokLive {
     this.interrupted = false;
 
     this.committedItemIds = new Set();
-    this.turnSeq = 0;
+    // Continues the delta-IndexedDB sequence across reconnects so new
+    // turns never overwrite recovery rows written before the drop.
+    this.turnSeq = Math.max(0, Number(startSeq) || 0);
     this.userCapture = null;
 
     this.activeResponseDone = null;
     this.resolveActiveResponseDone = null;
-    this.toolContinuation = false;
 
     this.activeAssistant = null;
     this.playbackSources = new Set();
@@ -458,7 +460,6 @@ export class GrokLive {
 
     this.onToolLoaded(dossier);
 
-    this.toolContinuation = true;
     this.sendJson({
       type: 'conversation.item.create',
       item: {
@@ -470,7 +471,6 @@ export class GrokLive {
       },
     });
     this.sendJson({ type: 'response.create' });
-    this.toolContinuation = false;
   }
 
   /* -------------------------------------------------------- playback */
@@ -558,12 +558,15 @@ export class GrokLive {
     this.playing = false;
     this.playHead = this.context?.currentTime || 0;
 
+    // Flag BEFORE committing so the truncated turn is recorded as
+    // stopped_early (Trap 3) instead of a complete assistant turn.
+    this.interrupted = true;
+
     if (this.activeAssistant && this.activeAssistant.text.trim()) {
       this.commitAssistantTurn(this.activeAssistant.text);
       this.activeAssistant = null;
     }
 
-    this.interrupted = true;
     this.sendJson({ type: 'response.cancel' });
     this.reopenMic();
   }
@@ -585,6 +588,10 @@ export class GrokLive {
     clearTimeout(this.drainTimer);
 
     this.mic?.holdMic(true);
+
+    // The session is ending mid-response: mark the truncated turn as
+    // stopped_early before committing it.
+    this.interrupted = true;
 
     if (this.activeAssistant?.text.trim()) {
       this.commitAssistantTurn(this.activeAssistant.text);

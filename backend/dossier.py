@@ -336,7 +336,13 @@ def build_dossier(
     if tier3.parts:
         sections.append(tier3.text())
 
-    tier4 = _Tier(TIER4_CAP, header="NOTES:")
+    # Reserve the section-join separators ("\n\n", 2 chars each) so the
+    # joined dossier is bounded by TOTAL_CAP even when every tier fills
+    # exactly to its cap.
+    tier4 = _Tier(
+        max(TIER4_CAP - 2 * len(sections), 200),
+        header="NOTES:",
+    )
     hints = _glossary_hints(topic, tokens)
     if hints:
         tier4.try_add("HINTS: " + hints)
@@ -501,7 +507,7 @@ def replay_turns_block(recent_turns: list[dict]) -> str:
     lines = []
     for turn in recent_turns:
         speaker = (
-            "Matt"
+            settings.owner_name
             if turn.get("speaker") == "user"
             else "Rubi"
         )

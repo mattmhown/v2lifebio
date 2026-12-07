@@ -315,7 +315,11 @@ begin
     started_at, ended_at, transcript, recalled_moment_ids
   ) values (
     p_session_id, p_mode, coalesce(p_topic_directive, ''),
-    p_focus_era_id, p_focus_arc_id, p_focus_moment_id,
+    -- Soft refs: silently null ids whose row no longer exists so the
+    -- save can never reject (and never stores dangling pointers).
+    (select e.id from eras e where e.id = p_focus_era_id),
+    (select a.id from arcs a where a.id = p_focus_arc_id),
+    (select m.id from moments m where m.id = p_focus_moment_id),
     p_started_at, p_ended_at, coalesce(p_transcript, '[]'::jsonb), valid_recalls
   )
   on conflict (id) do nothing;

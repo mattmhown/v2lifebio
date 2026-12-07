@@ -71,9 +71,9 @@ class AssemblyAI:
             ) from error
 
         if response.is_error:
+            # Status code only — never upstream bodies, headers, or keys.
             raise RuntimeError(
-                f"AssemblyAI HTTP {response.status_code}: "
-                f"{response.text[:1200]}"
+                f"AssemblyAI HTTP {response.status_code}"
             )
 
         if not response.content:

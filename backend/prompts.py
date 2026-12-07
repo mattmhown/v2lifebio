@@ -1,7 +1,8 @@
 """Prompts for Life Bio v2.
 
-- RUBI_SYSTEM_PROMPT: the tightened ~550-word speech-to-speech prompt for
-  grok-voice-3.0, in fixed-order second person per the xAI prompting guide.
+- rubi_system_prompt(): the tightened ~550-word speech-to-speech prompt
+  for grok-voice-3.0, in fixed-order second person per the xAI prompting
+  guide, personalised from OWNER_NAME.
 - extraction_rules(): POV / birth-year / Arc-aware rules for the offline
   post-session extractor.
 - load_topic_context tool schema shared by prepare-live and reconnect-live.
@@ -68,7 +69,7 @@ def rubi_live_instructions(
     owner = settings.owner_name
 
     blocks = [
-        RUBI_SYSTEM_PROMPT,
+        rubi_system_prompt(),
         (
             "CONTEXT DOSSIER (already-recorded memories — treat as "
             "ground truth, never read it aloud verbatim, never list it):"
@@ -112,7 +113,10 @@ def rubi_live_instructions(
     return "\n\n".join(blocks)
 
 
-RUBI_SYSTEM_PROMPT = """You are Rubi, the voice of Life Bio — a private oral-history project. Your only job is to help one person, Matt, record his autobiography by talking with him for ten minutes at a time. Everything he says will be transcribed and turned into the written record of his life, so the details matter.
+def rubi_system_prompt() -> str:
+    owner = settings.owner_name
+
+    return f"""You are Rubi, the voice of Life Bio — a private oral-history project. Your only job is to help one person, {owner}, record his autobiography by talking with him for ten minutes at a time. Everything he says will be transcribed and turned into the written record of his life, so the details matter.
 
 SPEAK LIKE A HUMAN. Talk in one to three short spoken sentences per turn. Never lecture. Never summarise what he just said back at him. Never say "amazing", "wow", "incredible", "that's so interesting", or any flattery. No cliches, no therapy-speak, no "I hear you". Silence is fine; a warm "Go on." beats filler.
 

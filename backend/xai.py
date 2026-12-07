@@ -47,9 +47,8 @@ class XAI:
             ) from error
 
         if response.is_error:
-            raise RuntimeError(
-                f"xAI HTTP {response.status_code}: {response.text[:1200]}"
-            )
+            # Status code only — never upstream bodies, headers, or keys.
+            raise RuntimeError(f"xAI HTTP {response.status_code}")
 
         try:
             payload = response.json()
