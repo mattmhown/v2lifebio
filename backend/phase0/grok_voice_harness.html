@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Life Bio Phase 0 — Grok Voice 3.0 Validation Harness</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #14110c; color: #efe6d5;
+         font: 15px/1.5 -apple-system, "SF Pro Text", system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 20px 16px 60px; }
+  h1 { font-size: 20px; color: #d4a94e; margin: 8px 0 4px; }
+  h2 { font-size: 15px; color: #d4a94e; margin: 22px 0 8px;
+       border-top: 1px solid #3a3325; padding-top: 14px; }
+  p.hint { color: #a89778; font-size: 13px; margin: 4px 0 10px; }
+  textarea, input, select { width: 100%; background: #0c0a07; color: #efe6d5;
+      border: 1px solid #4a4130; border-radius: 8px; padding: 9px;
+      font-size: 16px; }
+  button { background: #d4a94e; color: #14110c; border: 0; border-radius: 8px;
+      padding: 11px 16px; font-size: 15px; font-weight: 600; margin: 4px 6px 4px 0; }
+  button.ghost { background: transparent; color: #d4a94e;
+      border: 1px solid #4a4130; }
+  button.danger { background: #b3413a; color: #fff; }
+  button:disabled { opacity: 0.4; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  label.check { font-size: 13px; color: #a89778; }
+  #log { height: 300px; overflow-y: auto; background: #0c0a07;
+      border: 1px solid #3a3325; border-radius: 8px; padding: 8px;
+      font: 11px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap;
+      word-break: break-word; }
+  .evt-user  { color: #7fc97f; }
+  .evt-assist{ color: #d4a94e; }
+  .evt-err   { color: #ff8f7a; }
+  .evt-info  { color: #a89778; }
+  #verdicts div { padding: 6px 0; border-bottom: 1px dashed #3a3325; font-size: 14px; }
+  .pass { color: #7fc97f; font-weight: 600; }
+  .fail { color: #ff8f7a; font-weight: 600; }
+  .todo { color: #a89778; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Life Bio Phase 0 — Grok Voice 3.0 Validation Gate</h1>
+  <p class="hint">Mint a secret with <code>mint_token.py</code>, paste it below, then run
+  the five checks in order. Every raw WebSocket event is logged so the exact accepted
+  <code>turn_detection</code> schema and event names are captured, not guessed.</p>
+
+  <textarea id="token" rows="2" placeholder="xai client secret (ephemeral token from mint_token.py)"></textarea>
+  <div class="row" style="margin-top:8px">
+    <select id="model" style="width:auto">
+      <option value="grok-voice-3.0">grok-voice-3.0</option>
+      <option value="grok-voice-latest">grok-voice-latest</option>
+    </select>
+    <select id="voice" style="width:auto">
+      <option value="eve">eve</option>
+      <option value="ara">ara</option>
+      <option value="rex">rex</option>
+    </select>
+    <label class="check"><input type="checkbox" id="useKeyterms" checked> keyterms</label>
+    <label class="check"><input type="checkbox" id="testExtendedVad"> test extended VAD fields</label>
+    <label class="check"><input type="checkbox" id="input48k"> input at 48 kHz (vs 24 kHz)</label>
+    <label class="check"><input type="checkbox" id="manualTurns"> manual turns (no VAD)</label>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button id="connect">Connect &amp; Run session.update</button>
+    <button id="mic" disabled>Start mic</button>
+    <button id="pauseTest" disabled>Run 1.5s pause test</button>
+    <button id="commit" class="ghost" disabled>commit + response.create (manual mode)</button>
+    <button id="interrupt" class="danger" disabled>Interrupt</button>
+    <button id="hangup" class="ghost" disabled>Hang up</button>
+    <button id="save" class="ghost">Download event log</button>
+  </div>
+
+  <h2>Check 2 — VAD patience (1.5s mid-sentence pause)</h2>
+  <p class="hint">Tap "Run 1.5s pause test", then read the prompt aloud, pausing 1.5s at the
+  marked point, without stopping. PASS = exactly one committed user item and one Rubi reply
+  only after you finish.</p>
+  <div id="script" class="hint">Script: "Back in <b>[pause 1.5s]</b> two thousand and six I moved
+  out of Chirnside Park into a rental in Croydon with two mates from the apprenticeship."</div>
+
+  <h2>Check 3 — Australian proper nouns (say all eight, ~60s)</h2>
+  <p class="hint">Mooroolbark · Coldstream · Chirnside Park · Wantirna · Charles Morris ·
+  Schneider Electric · HMAS Cerberus · Shine Tech Services. Then read the committed turns
+  below and score each noun.</p>
+  <div id="properNouns"></div>
+
+  <h2>Verdicts</h2>
+  <div id="verdicts"></div>
+
+  <h2>Transcripts</h2>
+  <div id="turns" class="hint">Committed turns appear here.</div>
+
+  <h2>Raw event log</h2>
+  <div id="log"></div>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const events = [];
+  const committed = [];
+  let ws = null;
+  let audioCtx = null, worklet = null, stream = null, analyserSource = null;
+  let inputRate = 24000;
+  let micOpen = true;
+  let activeSources = [];
+  let playHead = 0;
+  let pauseTestArmed = false;
+  let speechStartedAt = 0, lastSpeechEndedAt = 0;
+  let vadPatienceOk = true;
+  let currentUserItemId = null;
+
+  function log(text, cls) {
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = text;
+    $('log').appendChild(line);
+    $('log').scrollTop = $('log').scrollHeight;
+    events.push(text);
+  }
+
+  function verdict(id, label, state, note) {
+    let el = $(id);
+    if (!el) {
+      el = document.createElement('div');
+      el.id = id;
+      $('verdicts').appendChild(el);
+    }
+    const badge = state === 'pass' ? '<span class="pass">PASS</span>'
+      : state === 'fail' ? '<span class="fail">FAIL</span>'
+      : '<span class="todo">TODO</span>';
+    el.innerHTML = badge + ' — ' + label + (note ? ' · ' + note : '');
+  }
+
+  const KEYTERMS = ['Mooroolbark', 'Coldstream', 'Chirnside Park', 'Wantirna',
+    'Charles Morris', 'Schneider Electric', 'HMAS Cerberus', 'Shine Tech Services'];
+
+  $('properNouns').innerHTML = KEYTERMS.map((t) =>
+    `<label class="check" style="display:block;margin:2px 0">
+       <input type="checkbox" data-noun="${t}"> <b>${t}</b> transcribed correctly</label>`).join('');
+
+  function pcm16ToBase64(int16) {
+    const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function buildSessionConfig() {
+    const session = {
+      voice: $('voice').value,
+      instructions:
+        'You are Rubi, an oral-history interviewer helping one person record their ' +
+        'autobiography. Reply in one to three short spoken sentences and ask at most one ' +
+        'single-barrelled question per turn. Never flatter, never use cliches. If the ' +
+        'person pauses mid-thought, wait silently.',
+      turn_detection: $('manualTurns').checked
+        ? null
+        : { type: 'server_vad' },
+      audio: {
+        input: {
+          format: { type: 'audio/pcm', rate: inputRate },
+          transcription: {},
+        },
+        output: { format: { type: 'audio/pcm', rate: 24000 } },
+      },
+    };
+
+    if ($('useKeyterms').checked) {
+      session.audio.input.transcription.keyterms = KEYTERMS;
+    }
+
+    if ($('testExtendedVad').checked && !$('manualTurns').checked) {
+      log('TEST: extending turn_detection with undocumented OpenAI-style fields '
+          + '(silence_duration_ms / prefix_padding_ms). Watch for an error event — '
+          + 'if one arrives, those fields are NOT supported by grok-voice-3.0.', 'evt-info');
+      session.turn_detection.silence_duration_ms = 1200;
+      session.turn_detection.prefix_padding_ms = 300;
+    }
+
+    return { type: 'session.update', session };
+  }
+
+  function send(obj) { ws.send(JSON.stringify(obj)); }
+
+  function appendUserTurn(text, itemId) {
+    const el = document.createElement('div');
+    el.setAttribute('data-item-id', itemId || '');
+    el.innerHTML = '<b style="color:#7fc97f">You:</b> ' + text;
+    $('turns').appendChild(el);
+    committed.push({ speaker: 'user', itemId: itemId || null, text });
+    if (itemId) el.setAttribute('data-item-id', itemId);
+  }
+
+  function appendAssistantTurn(text) {
+    const el = document.createElement('div');
+    el.innerHTML = '<b style="color:#d4a94e">Rubi:</b> ' + text;
+    $('turns').appendChild(el);
+    committed.push({ speaker: 'assistant', text });
+  }
+
+  function scorePauseTest() {
+    const userTurns = committed.filter((t) => t.speaker === 'user');
+    verdict('v-pause', 'Check 2: 1.5s mid-sentence pause held in ONE turn',
+      userTurns.length === 1 ? 'pass' : 'fail',
+      userTurns.length + ' committed user turn(s) — expected 1. ' +
+      (userTurns.length === 1
+        ? ''
+        : 'If >1, server VAD ended the turn during the pause; keep default ' +
+          'turn_detection {type:"server_vad"} or tune idle/patience fields the ' +
+          'error log reveals.'));
+    const said = (userTurns.map((t) => t.text).join(' ') || '').toLowerCase();
+    const nounsOk = ['chirnside', 'croydon'].every((n) => said.includes(n));
+    if (userTurns.length === 1 && !nounsOk) {
+      verdict('v-pause', 'Check 2: pause held in ONE turn', 'fail',
+        'transcript incomplete — speak louder / closer to mic');
+    }
+  }
+
+  async function startMic() {
+    inputRate = $('input48k').checked ? 48000 : 24000;
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+    });
+    audioCtx = new AudioContext();
+    log('INFO hardware AudioContext rate = ' + audioCtx.sampleRate
+        + ' Hz (iOS ignores forced rates; worklet resamples)', 'evt-info');
+    await audioCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([
+      'class R extends AudioWorkletProcessor{' +
+      'constructor(o){super();this.r=(o.processorOptions||{}).targetRate||24000;' +
+      'this.pos=0;this.prev=0}' +
+      'process(i){const c=i[0]&&i[0][0];if(!c||!c.length)return true;' +
+      'const inp=new Float32Array(c.length+1);inp[0]=this.prev;inp.set(c,1);' +
+      'const out=[];while(this.pos<c.length){const li=Math.floor(this.pos);' +
+      'const fr=this.pos-li;const l=inp[li],rr=inp[Math.min(li+1,inp.length-1)];' +
+      'let s=l+(rr-l)*fr;s=Math.max(-1,Math.min(1,s));' +
+      'out.push(s<0?Math.round(s*0x8000):Math.round(s*0x7fff));this.pos+=this.r}' +
+      'this.pos-=c.length;this.prev=c[c.length-1];if(out.length){' +
+      'const pcm=new Int16Array(out);this.port.postMessage(pcm.buffer,[pcm.buffer])}' +
+      'return true}}registerProcessor("r",R);'
+    ], { type: 'application/javascript' })));
+
+    const lpA = audioCtx.createBiquadFilter();
+    const lpB = audioCtx.createBiquadFilter();
+    for (const f of [lpA, lpB]) {
+      f.type = 'lowpass';
+      f.frequency.value = inputRate === 16000 ? 7000 : 11000;
+      f.Q.value = 0.707;
+    }
+    worklet = new AudioWorkletNode(audioCtx, 'r', {
+      processorOptions: { targetRate: inputRate },
+    });
+    worklet.port.onmessage = (e) => {
+      if (!micOpen || !ws || ws.readyState !== 1) return;
+      send({
+        type: 'input_audio_buffer.append',
+        audio: pcm16ToBase64(new Int16Array(e.data)),
+      });
+    };
+    analyserSource = audioCtx.createMediaStreamSource(stream);
+    analyserSource.connect(lpA).connect(lpB).connect(worklet);
+    worklet.connect(audioCtx.destination);
+    log('INFO mic streaming at ' + inputRate + ' Hz target', 'evt-info');
+  }
+
+  function playPcm(base64) {
+    const raw = atob(base64);
+    const buf = new ArrayBuffer(raw.length);
+    const view = new Uint8Array(buf);
+    for (let i = 0; i < raw.length; i++) view[i] = raw.charCodeAt(i);
+    const pcm = new Int16Array(buf);
+    const frame = audioCtx.createBuffer(1, pcm.length, 24000);
+    const ch = frame.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    const src = audioCtx.createBufferSource();
+    src.buffer = frame;
+    src.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    if (playHead < now) playHead = now + 0.02;
+    src.start(playHead);
+    playHead += frame.duration;
+    activeSources.push(src);
+    src.onended = () => {
+      activeSources = activeSources.filter((s) => s !== src);
+    };
+  }
+
+  function interrupt() {
+    for (const s of activeSources) { try { s.stop(); } catch {} }
+    activeSources = [];
+    playHead = 0;
+    send({ type: 'response.cancel' });
+    micOpen = true;
+    log('INTERRUPT: playback stopped, response.cancel sent, mic reopened', 'evt-info');
+  }
+
+  async function connect() {
+    const token = $('token').value.trim();
+    if (!token) { alert('Paste the ephemeral token first.'); return; }
+    inputRate = $('input48k').checked ? 48000 : 24000;
+    ws = new WebSocket(
+      'wss://api.x.ai/v1/realtime?model=' + encodeURIComponent($('model').value),
+      ['xai-client-secret.' + token],
+    );
+    ws.onopen = () => {
+      log('OPEN wss://api.x.ai/v1/realtime?model=' + $('model').value, 'evt-info');
+      const cfg = buildSessionConfig();
+      log('SEND session.update → ' + JSON.stringify(cfg.session), 'evt-info');
+      send(cfg);
+    };
+    ws.onmessage = (e) => {
+      const evt = JSON.parse(e.data);
+      handleEvent(evt);
+    };
+    ws.onerror = () => log('WS error — check token expiry / model name', 'evt-err');
+    ws.onclose = (e) => {
+      log('CLOSE code=' + e.code + ' reason=' + (e.reason || 'none'), 'evt-err');
+      $('mic').disabled = $('pauseTest').disabled = $('interrupt').disabled = true;
+    };
+    await new Promise((resolve, reject) => {
+      ws.onopen = (orig) => async () => {
+        log('OPEN wss://api.x.ai/v1/realtime?model=' + $('model').value, 'evt-info');
+        const cfg = buildSessionConfig();
+        log('SEND session.update → ' + JSON.stringify(cfg.session), 'evt-info');
+        send(cfg);
+        resolve();
+      };
+      ws.onerror = () => { log('WS error', 'evt-err'); reject(new Error('ws error')); };
+    });
+    await startMic();
+    $('mic').disabled = $('pauseTest').disabled = true;
+    $('interrupt').disabled = false;
+    $('hangup').disabled = false;
+    $('commit').disabled = !$('manualTurns').checked;
+  }
+
+  let assistantCaption = '';
+
+  function handleEvent(evt) {
+    const t = evt.type;
+    if (t !== 'response.output_audio.delta') {
+      log('← ' + JSON.stringify(evt).slice(0, 500), 'evt-info');
+    }
+
+    switch (t) {
+      case 'session.created':
+        log('SESSION CREATED — check 1 (ZDR) must be confirmed manually in the '
+            + 'xAI Console: Team settings → Zero Data Retention shows "Enabled".', 'evt-info');
+        verdict('v-zdr', 'Check 1: team-level ZDR enabled in xAI Console', 'todo',
+          'confirm manually');
+        verdict('v-vad', 'Check 2: turn_detection schema accepted without error', 'todo',
+          'waiting for session.updated / error');
+        break;
+      case 'session.updated':
+        verdict('v-vad', 'Check 2: turn_detection schema accepted without error',
+          'pass', JSON.stringify(evt.session?.turn_detection));
+        break;
+      case 'error':
+        verdict('v-vad', 'Check 2: turn_detection schema accepted without error',
+          'fail', (evt.error?.message || '').slice(0, 200));
+        break;
+      case 'input_audio_buffer.speech_started':
+        speechStartedAt = performance.now();
+        if (activeSources.length) interrupt();
+        break;
+      case 'input_audio_buffer.speech_stopped':
+        lastSpeechEndedAt = performance.now();
+        break;
+      case 'conversation.item.input_audio_transcription.updated':
+        log('← cumulative input transcript: ' + evt.transcript, 'evt-user');
+        break;
+      case 'conversation.item.input_audio_transcription.completed':
+        if (pauseTestArmed) {
+          if (currentUserItemId && currentUserItemId !== evt.item_id) {
+            vadPatienceOk = false;
+          }
+          currentUserItemId = evt.item_id;
+        }
+        appendUserTurn(evt.transcript, evt.item_id);
+        break;
+      case 'response.output_audio_transcript.delta':
+        assistantCaption += evt.delta || '';
+        break;
+      case 'response.output_audio_transcript.done':
+        appendAssistantTurn(evt.transcript || assistantCaption);
+        assistantCaption = '';
+        if (pauseTestArmed) { scorePauseTest(); pauseTestArmed = false; }
+        break;
+      case 'response.output_audio.delta':
+        if (evt.delta) playPcm(evt.delta);
+        break;
+      case 'response.done':
+        break;
+      default:
+        break;
+    }
+  }
+
+  $('connect').addEventListener('click', () => connect().catch((e) => {
+    log('CONNECT FAILED: ' + e.message, 'evt-err');
+  }));
+  $('pauseTest').addEventListener('click', () => {
+    pauseTestArmed = true;
+    currentUserItemId = null;
+    log('PAUSE TEST ARMED — speak the scripted sentence with one 1.5s pause.', 'evt-info');
+    verdict('v-pause', 'Check 2: 1.5s mid-sentence pause held in ONE turn', 'todo',
+      'listening…');
+  });
+  $('commit').addEventListener('click', () => {
+    send({ type: 'input_audio_buffer.commit' });
+    send({ type: 'response.create' });
+  });
+  $('interrupt').addEventListener('click', interrupt);
+  $('hangup').addEventListener('click', () => { if (ws) ws.close(); });
+  $('save').addEventListener('click', () => {
+    const nouns = [...document.querySelectorAll('[data-noun]')]
+      .filter((c) => c.checked)
+      .map((c) => c.getAttribute('data-noun'));
+    const report = {
+      checkedAt: new Date().toISOString(),
+      model: $('model').value,
+      voice: $('voice').value,
+      inputRateHz: inputRate,
+      keyterms: $('useKeyterms').checked,
+      extendedVadTested: $('testExtendedVad').checked,
+      properNounsCorrect: nouns,
+      turns: committed,
+      events,
+    };
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'phase0-grok-voice-report.json';
+    a.click();
+  });
+  document.querySelectorAll('[data-noun]').forEach((c) => {
+    c.addEventListener('change', () => {
+      const all = [...document.querySelectorAll('[data-noun]')];
+      const ok = all.filter((x) => x.checked).length;
+      verdict('v-nouns', 'Check 3: Australian proper nouns transcribed', ok === 8
+        ? 'pass' : 'todo', ok + ' / 8 marked correct');
+    });
+  });
+  $('input48k').addEventListener('change', () => {
+    verdict('v-rate', 'Check 5: 24 kHz vs 48 kHz iOS Safari clarity', 'todo',
+      'mark after listening to both');
+  });
+  window.addEventListener('beforeunload', () => { if (ws) ws.close(); });
+  log('Harness ready. 1) mint_token.py → paste secret. 2) Connect. '
+      + '3) Run pause test. 4) Say all 8 proper nouns. 5) Tick nouns, toggle '
+      + '48 kHz, repeat, then Download event log.', 'evt-info');
+  verdict('v-prompt', 'Check 4: Rubi prompt discipline (zero flattery, '
+      + 'max 1 single-barrelled question)', 'todo', 'judge from Rubi turns above');
+})();
+</script>
+</body>
+</html>
