@@ -4271,15 +4271,3 @@ fieldset.field {
     display: none;
   }
 }
-
-/* ==========================================================================
-   27. Access gate lock screen (replaces the Basic Auth prompt).
-   ========================================================================== */
-
-.splash-error .field {
-  width: 100%;
-}
-
-.splash-error .access-error {
-  color: var(--crimson-bright);
-}

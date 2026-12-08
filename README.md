@@ -183,30 +183,17 @@ secret header) ever talks to it.
 
 ### 3. Apache web root
 
-Basic Auth and `.htaccess` are removed by design decision, pending a
-later security review. In their place `api.php` checks an **access
-token** before it forwards anything:
+`api.php` checks an **access token** before it forwards anything:
 
-- `api-config.php` holds `access_token` (at least 15 characters). If it
-  is missing or shorter, `api.php` answers `503 ACCESS_NOT_CONFIGURED`
-  for every request, so a half-configured server stays closed.
-- Open the app once as `https://SITE/?token=<access_token>`. The page
-  stores the token in `localStorage` and removes it from the address bar.
-  Every API call then sends it in the `X-Life-Bio-Access` header, which
-  `api.php` compares with `hash_equals`. A missing or wrong token gets
-  `401 ACCESS_DENIED` and nothing is forwarded to the droplet. The token
-  is never accepted in the query string by `api.php`, so it does not end
-  up in Apache access logs on each request.
-- If the token is missing or rejected, the app shows a lock screen where
-  it can be typed in. An iOS Home Screen install keeps its own storage,
-  separate from Safari, so it asks once on first launch.
-- To rotate, change `access_token` in `api-config.php`; every device
-  falls back to the lock screen until it is given the new value.
-
-The token gates `api.php` only. The static files (HTML, JS, CSS) are
-still public; they hold no secrets and no archive content. The token
-travels in clear text inside HTTPS and sits in `localStorage` on the
-device, so it is a single-user shared secret, not an account system.
+- `api-config.php` holds `access_token`. If it is empty or `CHANGE_ME`,
+  `api.php` answers `503 ACCESS_NOT_CONFIGURED` for every request.
+- Open the app as `https://SITE/?token=<access_token>` and save that page
+  to the iPhone Home Screen. The token stays in the URL, so the icon
+  keeps it. Every API call sends it as `api.php?token=...`. A missing or
+  wrong token gets `403 ACCESS_DENIED` and nothing reaches the droplet.
+- No token in the URL, or a wrong one: the app shows Access Denied.
+- To rotate, change `access_token` in `api-config.php` and re-save the
+  Home Screen icon with the new URL.
 
 Layout on the web host:
 
@@ -221,8 +208,8 @@ Layout on the web host:
 - Copy `api-config.example.php` → `api-config.php`; set `droplet_url` to
   the HTTPS origin that reverse-proxies to `127.0.0.1:8787` and
   `shared_secret` to exactly `BACKEND_SHARED_SECRET` from the droplet
-  `.env`. Set `access_token` to a random string of at least 15
-  characters (for example `openssl rand -hex 8`, 16 characters).
+  `.env`. Set `access_token` to a random string (for example
+  `openssl rand -hex 8`).
 - Enable `mod_proxy`, `mod_proxy_http`, `mod_headers`,
   `mod_rewrite`; the droplet origin vhost must forward
   `https://DROPLET_ORIGIN/v1/*` to `http://127.0.0.1:8787/v1/*`.
@@ -272,8 +259,8 @@ this tree. Confirm none of the following exist before go-live:
 - [ ] `frontend/crazy/api.php` deployed to web root; `api-config.php`
       permissions 600
 - [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
-      without the header returns `401 ACCESS_DENIED`
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-v2-2026-12-08-r4`) and
+      without `token=` returns `403 ACCESS_DENIED`
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-v2-2026-12-08-r5`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key

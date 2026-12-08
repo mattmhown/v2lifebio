@@ -21,24 +21,22 @@ function respond(int $status, array $payload): void
 }
 
 /*
- * Access gate (replaces Basic Auth). The PWA is opened once as
- * https://SITE/?token=ACCESS_TOKEN; the frontend keeps the token and sends
- * it on every call in the X-Life-Bio-Access header (a header, not a query
- * parameter, so it never lands in web-server access logs). Fails closed:
- * an unset or short token refuses every request.
+ * Access gate: every call must carry ?token=ACCESS_TOKEN, the same token
+ * that is in the app's URL. Missing or wrong token: refused, nothing is
+ * forwarded. An unset token on the server refuses everything.
  */
-if (strlen($accessToken) < 15) {
+if ($accessToken === '' || $accessToken === 'CHANGE_ME') {
     respond(503, [
         'detail' => 'The access token is not configured on the server.',
         'code' => 'ACCESS_NOT_CONFIGURED',
     ]);
 }
 
-$suppliedToken = (string) ($_SERVER['HTTP_X_LIFE_BIO_ACCESS'] ?? '');
+$suppliedToken = $_GET['token'] ?? '';
 
-if ($suppliedToken === '' || !hash_equals($accessToken, $suppliedToken)) {
-    respond(401, [
-        'detail' => 'Access token required.',
+if (!is_string($suppliedToken) || !hash_equals($accessToken, $suppliedToken)) {
+    respond(403, [
+        'detail' => 'Invalid or missing access token',
         'code' => 'ACCESS_DENIED',
     ]);
 }

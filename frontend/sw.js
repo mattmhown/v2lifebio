@@ -1,5 +1,5 @@
-const CACHE_NAME = 'life-bio-v2-2026-12-08-r4';
-const BUILD_ID = 'life-bio-v2-2026-12-08-r4';
+const CACHE_NAME = 'life-bio-v2-2026-12-08-r5';
+const BUILD_ID = 'life-bio-v2-2026-12-08-r5';
 
 // Every ES module of the v2 app is critical: missing one module would
 // break the app shell on the next offline launch. The list must be

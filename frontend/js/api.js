@@ -15,64 +15,24 @@
 const API_ENDPOINT = './api.php';
 
 /* ------------------------------------------------------- access token
- * The app is opened once as https://SITE/?token=ACCESS_TOKEN. The token
- * is kept in localStorage and sent to api.php in the X-Life-Bio-Access
- * header on every call; api.php refuses anything that does not match.
- * It is removed from the address bar so it does not linger in history,
- * screenshots, or a shared link. An installed iOS Home Screen app has
- * storage separate from Safari, so the lock screen also accepts it typed.
+ * The app is opened as https://SITE/?token=ACCESS_TOKEN and the token stays
+ * in the URL, so the Home Screen icon keeps it. Every api.php call carries
+ * it as ?token=; api.php refuses anything that does not match.
  */
-const ACCESS_STORAGE_KEY = 'life-bio-access-token';
+export const ACCESS_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
 export const ACCESS_DENIED_EVENT = 'life-bio:access-denied';
-
-export function getAccessToken() {
-  try {
-    return localStorage.getItem(ACCESS_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function setAccessToken(token) {
-  const value = String(token || '').trim();
-
-  try {
-    if (value) {
-      localStorage.setItem(ACCESS_STORAGE_KEY, value);
-    } else {
-      localStorage.removeItem(ACCESS_STORAGE_KEY);
-    }
-  } catch {}
-}
-
-function captureAccessTokenFromUrl() {
-  const url = new URL(window.location.href);
-  const token = url.searchParams.get('token');
-
-  if (token === null) return;
-
-  setAccessToken(token);
-  url.searchParams.delete('token');
-
-  try {
-    window.history.replaceState(window.history.state, '', url.toString());
-  } catch {}
-}
-
-captureAccessTokenFromUrl();
 
 export const clone = (value) => JSON.parse(JSON.stringify(value));
 
 export async function api(path, options = {}) {
   const method = options.method || 'GET';
   const response = await fetch(
-    `${API_ENDPOINT}?path=${encodeURIComponent(path)}`,
+    `${API_ENDPOINT}?token=${encodeURIComponent(ACCESS_TOKEN)}&path=${encodeURIComponent(path)}`,
     {
       method,
       cache: 'no-store',
       signal: options.signal,
       headers: {
-        'X-Life-Bio-Access': getAccessToken(),
         ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       },
       body: options.body
@@ -92,12 +52,12 @@ export async function api(path, options = {}) {
 
   if (!response.ok) {
     if (
-      response.status === 401 &&
+      response.status === 403 &&
       data && typeof data === 'object' && data.code === 'ACCESS_DENIED'
     ) {
       window.dispatchEvent(new CustomEvent(ACCESS_DENIED_EVENT));
 
-      const denied = new Error('Access token required.');
+      const denied = new Error('Invalid or missing access token');
       denied.accessDenied = true;
       throw denied;
     }

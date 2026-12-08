@@ -2,7 +2,6 @@
   "name": "Life Bio",
   "short_name": "Life Bio",
   "description": "A private, voice-first archive of your life story.",
-  "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "display_override": ["standalone", "browser"],

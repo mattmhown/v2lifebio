@@ -14,8 +14,7 @@ import {
   ACCESS_DENIED_EVENT,
   api,
   clone,
-  getAccessToken,
-  setAccessToken,
+  ACCESS_TOKEN,
   appendTurnRecord,
   clearRecovery,
   loadRecovery,
@@ -174,10 +173,7 @@ Vue.createApp({
       recovery: null,
       recoveryBusy: false,
       starting: false,
-      locked: false,
-      accessInput: '',
-      accessError: '',
-      unlocking: false,
+      denied: !ACCESS_TOKEN,
 
       toastState: { message: '', kind: 'info' },
       toastTimer: null,
@@ -274,14 +270,14 @@ Vue.createApp({
   },
 
   async mounted() {
-    // Any call rejected by the api.php access gate shows the lock screen.
+    // No token in the URL, or api.php refuses it: Access Denied, nothing else.
+    if (this.denied) return;
+
     window.addEventListener(ACCESS_DENIED_EVENT, () => {
-      this.locked = true;
+      this.denied = true;
     });
 
-    this.locked = !getAccessToken();
-
-    if (!this.locked) await this.loadBootstrap();
+    await this.loadBootstrap();
 
     this.recovery = await this.loadMeaningfulRecovery();
 
@@ -365,41 +361,12 @@ Vue.createApp({
         };
         if (payload.owner_name) this.ownerName = payload.owner_name;
         this.bootError = '';
-        this.locked = false;
       } catch (error) {
-        if (error.accessDenied) {
-          this.locked = true;
-          return;
-        }
-        // Any other failure happened past the access gate: show it as a
-        // normal boot error instead of blaming the token.
-        this.locked = false;
+        if (error.accessDenied) return;
         this.bootError = error.message;
         if (this.ready) this.toast(error.message, 'error');
       } finally {
         this.refreshing = false;
-      }
-    },
-
-    async unlock() {
-      const token = String(this.accessInput || '').trim();
-
-      if (!token || this.unlocking) return;
-
-      this.unlocking = true;
-      this.accessError = '';
-      setAccessToken(token);
-
-      try {
-        await this.loadBootstrap();
-
-        if (this.locked) {
-          this.accessError = 'That token was not accepted.';
-        } else {
-          this.accessInput = '';
-        }
-      } finally {
-        this.unlocking = false;
       }
     },
 

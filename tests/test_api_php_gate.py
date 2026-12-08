@@ -19,7 +19,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 API_PHP = ROOT / "frontend" / "crazy" / "api.php"
-TOKEN = "TestToken123456"  # test-only value, 15 characters
+TOKEN = "TestToken123456"  # test-only value
 SHARED_SECRET = "upstream-shared-secret"
 
 pytestmark = pytest.mark.skipif(
@@ -83,10 +83,9 @@ def make_site(tmp_path: Path, upstream_port: int, access_token: str) -> Path:
     return docroot
 
 
-def call(port: int, headers: dict | None = None, path: str = "/v1/bootstrap"):
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/api.php?path={path}", headers=headers or {}
-    )
+def call(port: int, token: str | None = None, path: str = "/v1/bootstrap"):
+    query = f"path={path}" if token is None else f"token={token}&path={path}"
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/api.php?{query}")
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.loads(response.read() or b"null")
@@ -115,26 +114,20 @@ def site(tmp_path, upstream):
 
 def test_missing_token_is_refused_and_never_forwarded(site):
     status, body = call(site)
-    assert status == 401
+    assert status == 403
     assert body["code"] == "ACCESS_DENIED"
     assert Upstream.received == []
 
 
 def test_wrong_token_is_refused(site):
-    status, body = call(site, {"X-Life-Bio-Access": TOKEN[:-1] + "x"})
-    assert status == 401
+    status, body = call(site, TOKEN[:-1] + "x")
+    assert status == 403
     assert body["code"] == "ACCESS_DENIED"
     assert Upstream.received == []
 
 
-def test_token_in_query_string_is_not_accepted(site):
-    status, _ = call(site, path=f"/v1/bootstrap&token={TOKEN}")
-    assert status == 401
-    assert Upstream.received == []
-
-
-def test_correct_token_is_proxied_without_leaking_it(site):
-    status, body = call(site, {"X-Life-Bio-Access": TOKEN})
+def test_correct_token_is_proxied_and_not_forwarded(site):
+    status, body = call(site, TOKEN)
     assert status == 200
     assert body == {"upstream": "ok"}
     assert Upstream.received == [{
@@ -144,12 +137,22 @@ def test_correct_token_is_proxied_without_leaking_it(site):
     }]
 
 
-@pytest.mark.parametrize("configured", ["", "CHANGE_ME", "short-14-chars"])
-def test_unset_or_short_server_token_fails_closed(tmp_path, upstream, configured):
+def test_short_token_works(tmp_path, upstream):
+    port = free_port()
+    process = start_php(make_site(tmp_path, upstream, "7XKP3LQ97YC"), port)
+    try:
+        status, _ = call(port, "7XKP3LQ97YC")
+        assert status == 200
+    finally:
+        process.kill()
+
+
+@pytest.mark.parametrize("configured", ["", "CHANGE_ME"])
+def test_unset_server_token_fails_closed(tmp_path, upstream, configured):
     port = free_port()
     process = start_php(make_site(tmp_path, upstream, configured), port)
     try:
-        status, body = call(port, {"X-Life-Bio-Access": configured})
+        status, body = call(port, configured)
         assert status == 503
         assert body["code"] == "ACCESS_NOT_CONFIGURED"
         assert Upstream.received == []
