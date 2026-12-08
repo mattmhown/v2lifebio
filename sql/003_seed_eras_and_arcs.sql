@@ -1,7 +1,8 @@
 -- Life Bio v2 — seed: 10 contiguous, non-overlapping Eras (1988-2026,
 -- verified against OWNER_BIRTH_YEAR = 1988: zero gaps, zero overlaps) and
 -- 6 Core Arcs. Deterministic UUIDs so backend/scripts/reseed_v2.py and any
--- tooling can reference the same IDs. Idempotent: safe to re-run.
+-- tooling can reference the same IDs. Idempotent: safe to re-run — existing
+-- rows are never overwritten, so owner edits to eras/arcs survive a re-run.
 
 -- Eras (curated v1 descriptions preserved for eras 1-5, canonical spellings).
 
@@ -37,12 +38,7 @@ values
    'Ages 33–35', 2021, 2023, '', 'pending'),
   ('e5a00000-0000-4000-8000-000000000010',
    'Ages 35–38', 2023, 2026, '', 'pending')
-on conflict (id) do update
-set title = excluded.title,
-    start_year = excluded.start_year,
-    end_year = excluded.end_year,
-    description = excluded.description,
-    baseline_status = excluded.baseline_status;
+on conflict (id) do nothing;
 
 -- Core Arcs (kind = 'core'), replacing v1's hardcoded CATEGORIES enum.
 
@@ -66,9 +62,4 @@ values
   ('a2c00000-0000-4000-8000-000000000006',
    'health', 'Health & Mind', 'core',
    'Physical health, neurodivergence, stress, habits, fitness, and recovery', 6)
-on conflict (id) do update
-set slug = excluded.slug,
-    title = excluded.title,
-    kind = excluded.kind,
-    description = excluded.description,
-    sort_order = excluded.sort_order;
+on conflict (id) do nothing;

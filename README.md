@@ -39,7 +39,7 @@ Biographical Model (`Eras`, `Arcs`, `Moments`). The v1 repository
    `user` turn (server-side in `backend/sanitise.py`, re-verified in the
    Proofing Studio UI).
 6. **Zero-build solo-owner simplicity.** Vendored Vue 3 production bundle,
-   native ES modules, native CSS, Apache Basic Auth → `api.php` cURL proxy,
+   native ES modules, native CSS, `api.php` cURL proxy,
    single FastAPI service, Supabase via PostgREST only. No npm/Vite, no
    pgvector, no vector database.
 
@@ -99,9 +99,8 @@ frontend/
     app.js                   Vue application (Lobby, Listening Room, Atlas,
                              Search, Proofing Studio, Sessions)
   crazy/
-    api.php                  Apache Basic Auth → FastAPI cURL proxy
+    api.php                  FastAPI cURL proxy (adds the shared secret)
     api-config.example.php
-    htaccess.example
 data/legacy/                 archived v1 CSV exports (read-only inputs)
 tests/                       pytest: dossier ceiling, anchors, extraction
 ```
@@ -111,6 +110,11 @@ tests/                       pytest: dossier ceiling, anchors, extraction
 ## Deployment
 
 ### 1. Supabase
+
+On a project that still holds the v1 schema, first run
+`sql/000_preserve_v1_as_legacy.sql`: it moves every v1 table, view and
+function, unchanged, into a `legacy` schema the Data API does not expose,
+freeing the `sessions` / `eras` names for v2. No row is deleted.
 
 Run the SQL files in order in the Supabase SQL editor:
 
@@ -122,7 +126,7 @@ Run the SQL files in order in the Supabase SQL editor:
 Then run `backend/scripts/reseed_v2.py` once to replay the 8 committed
 legacy sessions chronologically with an interactive
 extract → review → commit loop (requires `SUPABASE_URL`,
-`SUPABASE_SERVICE_ROLE_KEY`, `ASSEMBLYAI_API_KEY` in `backend/.env`).
+`SUPABASE_SECRET_KEY`, `ASSEMBLYAI_API_KEY` in `backend/.env`).
 
 ### 2. FastAPI droplet service
 
@@ -148,9 +152,10 @@ Wants=network-online.target
 Type=simple
 User=lifebio
 Group=lifebio
-WorkingDirectory=/opt/life-bio/backend
+# The backend is a package (relative imports): run it from the repo root.
+WorkingDirectory=/opt/life-bio
 EnvironmentFile=/opt/life-bio/backend/.env
-ExecStart=/opt/life-bio/backend/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8787
+ExecStart=/opt/life-bio/backend/venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8787
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=20
@@ -168,7 +173,32 @@ curl -s http://127.0.0.1:8787/health
 The service listens on loopback only. Only `api.php` (with the shared
 secret header) ever talks to it.
 
-### 3. Apache web root + Basic Auth
+### 3. Apache web root
+
+Basic Auth and `.htaccess` are removed by design decision, pending a
+later security review. In their place `api.php` checks an **access
+token** before it forwards anything:
+
+- `api-config.php` holds `access_token` (at least 15 characters). If it
+  is missing or shorter, `api.php` answers `503 ACCESS_NOT_CONFIGURED`
+  for every request, so a half-configured server stays closed.
+- Open the app once as `https://SITE/?token=<access_token>`. The page
+  stores the token in `localStorage` and removes it from the address bar.
+  Every API call then sends it in the `X-Life-Bio-Access` header, which
+  `api.php` compares with `hash_equals`. A missing or wrong token gets
+  `401 ACCESS_DENIED` and nothing is forwarded to the droplet. The token
+  is never accepted in the query string by `api.php`, so it does not end
+  up in Apache access logs on each request.
+- If the token is missing or rejected, the app shows a lock screen where
+  it can be typed in. An iOS Home Screen install keeps its own storage,
+  separate from Safari, so it asks once on first launch.
+- To rotate, change `access_token` in `api-config.php`; every device
+  falls back to the lock screen until it is given the new value.
+
+The token gates `api.php` only. The static files (HTML, JS, CSS) are
+still public; they hold no secrets and no archive content. The token
+travels in clear text inside HTTPS and sits in `localStorage` on the
+device, so it is a single-user shared secret, not an account system.
 
 Layout on the web host:
 
@@ -176,7 +206,6 @@ Layout on the web host:
 /var/www/life-bio/            ← frontend/ contents (index.html, js/, …)
 /var/www/life-bio/api.php     ← frontend/crazy/api.php (copied to web root)
 /var/www/life-bio/api-config.php  ← from api-config.example.php, real values
-/home/ACCOUNT/private/life-bio.htpasswd
 ```
 
 - Copy `frontend/` to the web root.
@@ -184,14 +213,9 @@ Layout on the web host:
 - Copy `api-config.example.php` → `api-config.php`; set `droplet_url` to
   the HTTPS origin that reverse-proxies to `127.0.0.1:8787` and
   `shared_secret` to exactly `BACKEND_SHARED_SECRET` from the droplet
-  `.env`.
-- Adapt `htaccess.example` into `/var/www/life-bio/.htaccess`:
-  `AuthType Basic` + `AuthUserFile /home/ACCOUNT/private/life-bio.htpasswd`
-  + `Require valid-user`, deny `api-config.php`, dotfiles, `.env`, logs,
-  and `.sql`.
-- Create the password file:
-  `htpasswd -c /home/ACCOUNT/private/life-bio.htpasswd matt`
-- Enable `mod_auth_basic`, `mod_proxy`, `mod_proxy_http`, `mod_headers`,
+  `.env`. Set `access_token` to a random string of at least 15
+  characters (for example `openssl rand -hex 8`, 16 characters).
+- Enable `mod_proxy`, `mod_proxy_http`, `mod_headers`,
   `mod_rewrite`; the droplet origin vhost must forward
   `https://DROPLET_ORIGIN/v1/*` to `http://127.0.0.1:8787/v1/*`.
 - Serve everything over HTTPS (microphones and `AudioWorklet` are
@@ -203,7 +227,7 @@ Layout on the web host:
 
 All configuration is environment-driven (`backend/.env.example`):
 
-- `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `BACKEND_SHARED_SECRET`
+- `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `BACKEND_SHARED_SECRET`
 - `XAI_API_KEY`, `XAI_REALTIME_MODEL=grok-voice-3.0`, `XAI_REALTIME_VOICE`
 - `ASSEMBLYAI_API_KEY`, record + extraction model settings
 - `MAX_SESSION_SECONDS=600`, `OWNER_NAME`, `OWNER_BIRTH_YEAR=1988`,
@@ -218,8 +242,8 @@ Deleted from v1 and gone from v2: every `CARTESIA_*` variable, the
 ## Verification
 
 ```
-cd tests && python3 -m pytest test_dossier.py test_extraction_sanitisation.py -q
-python3 -c "import backend.main"      # 26 routes, imports cleanly
+python3 -m pytest -q                  # from the repo root
+python3 -c "import backend.main"      # 25 routes, imports cleanly
 node --check frontend/js/*.js frontend/sw.js frontend/pcm-worklet.js
 ```
 
@@ -238,8 +262,10 @@ this tree. Confirm none of the following exist before go-live:
 - [ ] No legacy monolithic `frontend/app.js`; `js/` modules only
 - [ ] No Pin drawer, `parent_entry_id`, or discovery-target code
 - [ ] `frontend/crazy/api.php` deployed to web root; `api-config.php`
-      permissions 600; `.htaccess` denies config/dotfiles
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-v2-2026-12-07-r1`) and
+      permissions 600
+- [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
+      without the header returns `401 ACCESS_DENIED`
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-v2-2026-12-08-r3`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key
@@ -247,7 +273,7 @@ this tree. Confirm none of the following exist before go-live:
 ## End-to-end verification checklist
 
 Desktop (Chrome/Safari):
-- [ ] Basic Auth prompt appears; app boots past splash; `/v1/bootstrap`
+- [ ] App boots past splash; `/v1/bootstrap`
       returns 10 eras, ≥6 arcs, matrix, recent sessions
 - [ ] Smart Topic Lobby: open conversation and targeted topic both start
 - [ ] Live: Rubi greets, speaks, captions render; tool call
@@ -257,7 +283,8 @@ Desktop (Chrome/Safari):
 - [ ] 10:00 timer warn at 2:00 and danger pulse at 0:30; auto-finish at 0
 - [ ] Simulate drop (kill network): console freezes timer, offers
       Reconnect & Continue / Finish & Save Now; both work; transcript
-      survives a full page reload via IndexedDB recovery banner
+      survives a full page reload via IndexedDB recovery banner, whose
+      Save now saves it directly (Record recoveries offer only Save now)
 - [ ] Record mode: pure transcription; final words survive (50 ms flush +
       ForceEndpoint/Terminate, no AssemblyAI error 3007)
 - [ ] Proofing Studio: extraction appears, anchors show VERIFIED against

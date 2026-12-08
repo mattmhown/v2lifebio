@@ -4,14 +4,15 @@ Zero in-memory live session state, zero conversation history dicts,
 zero per-session locks. Restarting this process mid-call breaks
 nothing: every route is a pure function of its request plus Supabase.
 
-All /v1/* routes sit behind Apache Basic Auth -> api.php, which forwards
-the X-Life-Bio-Service header (validated with hmac.compare_digest).
+All /v1/* routes require the X-Life-Bio-Service header, which api.php
+adds from api-config.php (validated with hmac.compare_digest).
 """
 
 import asyncio
 import hmac
 import json
 import logging
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request
@@ -86,7 +87,9 @@ async def service_guard(request: Request, call_next):
         if (
             not expected
             or not supplied
-            or not hmac.compare_digest(supplied, expected)
+            or not hmac.compare_digest(
+                supplied.encode("utf-8"), expected.encode("utf-8")
+            )
         ):
             return JSONResponse(
                 status_code=401,
@@ -200,6 +203,8 @@ async def search_matches(
     timeout: float | None = None,
 ) -> list[dict]:
     tokens = tokenize(topic)
+    if not tokens:
+        return []
     result = await db.db().rpc(
         "search_moments_hybrid",
         {
@@ -457,7 +462,24 @@ async def prepare_record(payload: PrepareRecordRequest):
     return encoded({
         "session_id": str(uuid4()),
         "stt": {
-            "websocket_url": "wss://streaming.assemblyai.com/v3/ws",
+            # Same query parameters as the proven v1 streaming_stt_url():
+            # without them AssemblyAI falls back to its default model and
+            # turn settings, and the client only commits formatted finals.
+            "websocket_url": (
+                "wss://streaming.assemblyai.com/v3/ws?"
+                + urlencode({
+                    "sample_rate": 16000,
+                    "encoding": "pcm_s16le",
+                    "speech_model": settings.aai_record_model,
+                    "mode": "max_accuracy",
+                    "min_turn_silence": (
+                        settings.aai_record_min_turn_silence_ms
+                    ),
+                    "max_turn_silence": (
+                        settings.aai_record_max_turn_silence_ms
+                    ),
+                })
+            ),
             "token": token,
             "model": settings.aai_record_model,
             "sample_rate": 16000,
@@ -530,6 +552,15 @@ async def edit_session(session_id: UUID, payload: SessionPatch):
     if not changes:
         raise HTTPException(400, "No changes supplied")
 
+    if "transcript" in changes:
+        current = await get_session(session_id)
+        if current["status"] in ("extracted", "committed"):
+            raise HTTPException(
+                409,
+                "The transcript cannot be edited after extraction: "
+                "its anchors are verified against the current text.",
+            )
+
     if "transcript" in changes and changes["transcript"] is not None:
         changes["transcript"] = [
             {
@@ -568,8 +599,10 @@ async def extraction_messages(session: dict) -> list[dict]:
         _recalled_moments(session),
     )
 
-    glossary = settings.canonical_glossary
-    canonical_people = sorted(set(people) | set(glossary.keys()))
+    # The glossary is untyped (places and people alike) and already reaches
+    # the model through extraction_rules(); merging its keys into people
+    # mislabelled suburbs as people and then self-reinforced.
+    canonical_people = sorted(set(people))
     canonical_places = sorted(set(places))
 
     payload = {
@@ -762,19 +795,31 @@ async def process_session(session_id: UUID):
 async def commit_session(session_id: UUID, payload: Extraction):
     session = await get_session(session_id)
 
+    already = {
+        "committed": True,
+        "already_committed": True,
+        "created_moment_ids": [],
+    }
+
     if session["status"] == "committed":
-        raise HTTPException(400, "Session is already committed")
+        return encoded({**already, "bootstrap": await bootstrap_payload()})
 
     eras, arcs = await asyncio.gather(list_eras(), list_arcs())
     extraction = sanitise_extraction(payload, session, eras, arcs)
 
-    result = await db.db().rpc(
-        "commit_extraction",
-        {
-            "p_session_id": str(session_id),
-            "p_extraction": extraction.model_dump(mode="json"),
-        },
-    )
+    try:
+        result = await db.db().rpc(
+            "commit_extraction",
+            {
+                "p_session_id": str(session_id),
+                "p_extraction": extraction.model_dump(mode="json"),
+            },
+        )
+    except db.DatabaseError as error:
+        # A concurrent duplicate commit lost the FOR UPDATE race.
+        if "SESSION_ALREADY_COMMITTED" not in error.message:
+            raise
+        result = already
 
     return encoded({
         **(result or {}),
@@ -820,6 +865,8 @@ async def moments_index(
     limit: int = 30,
 ):
     limit = max(1, min(limit, 100))
+    if q.strip() and not tokenize(q):
+        return encoded([])
     rows = await db.db().rpc(
         "search_moments_hybrid",
         {
@@ -874,8 +921,12 @@ async def update_moment(moment_id: UUID, payload: MomentPatch):
             "set_moment_links",
             {
                 "p_moment_id": str(moment_id),
-                "p_era_ids": [str(v) for v in (era_ids or [])],
-                "p_arc_ids": [str(v) for v in (arc_ids or [])],
+                "p_era_ids": (
+                    None if era_ids is None else [str(v) for v in era_ids]
+                ),
+                "p_arc_ids": (
+                    None if arc_ids is None else [str(v) for v in arc_ids]
+                ),
             },
         )
 
@@ -906,7 +957,7 @@ async def eras_index():
 async def create_era(payload: EraCreate):
     rows = await db.db().insert(
         "eras",
-        payload.model_dump(mode="json"),
+        payload.model_dump(mode="json", exclude_none=True),
     )
     return encoded(rows[0] if rows else None)
 

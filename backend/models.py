@@ -113,11 +113,11 @@ class FinishRequest(InputModel):
     recalled_moment_ids: list[UUID] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def validate_timestamps(self):
+    def clamp_timestamps(self):
+        # Durability first: a device clock jump must never make every
+        # Finish retry fail. Clamp rather than reject.
         if self.ended_at < self.started_at:
-            raise ValueError(
-                "ended_at must not precede started_at"
-            )
+            self.ended_at = self.started_at
         return self
 
 

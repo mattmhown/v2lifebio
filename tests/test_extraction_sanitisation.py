@@ -166,18 +166,16 @@ def test_proposal_temp_ids_count_as_valid_refs():
     assert cleaned.moments[0].era_refs == ["temp-era-1"]
 
 
-def test_finish_request_rejects_inverted_timestamps():
-    import pytest
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
-        FinishRequest.model_validate({
-            "session_id": SESSION_ID,
-            "mode": "live",
-            "started_at": "2026-01-01T10:00:00Z",
-            "ended_at": "2026-01-01T09:00:00Z",
-            "transcript": [],
-        })
+def test_finish_request_clamps_inverted_timestamps():
+    # Durability first: a device clock jump must not reject the save.
+    request = FinishRequest.model_validate({
+        "session_id": SESSION_ID,
+        "mode": "live",
+        "started_at": "2026-01-01T10:00:00Z",
+        "ended_at": "2026-01-01T09:00:00Z",
+        "transcript": [],
+    })
+    assert request.ended_at == request.started_at
 
 
 def test_finish_request_accepts_soft_refs_without_existence_check():

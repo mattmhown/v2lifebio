@@ -111,8 +111,12 @@ class Database:
         if body is not None:
             content = json.dumps(body, default=_json_default).encode()
 
+        # An explicit None would DISABLE every timeout in httpx; fall back
+        # to the client's 30 s default instead.
         request_timeout = (
-            httpx.Timeout(timeout) if timeout is not None else None
+            httpx.Timeout(timeout)
+            if timeout is not None
+            else httpx.USE_CLIENT_DEFAULT
         )
 
         attempts = 2 if method == "GET" else 1
@@ -128,10 +132,15 @@ class Database:
                     timeout=request_timeout,
                 )
                 break
-            except httpx.RemoteProtocolError:
+            except httpx.RemoteProtocolError as error:
                 # Stale keep-alive socket drop: idempotent GETs retry once.
+                # A bare `raise` here would escape the sibling handler below
+                # as an unhandled 500, so surface it as a handled 502.
                 if attempt + 1 >= attempts:
-                    raise
+                    raise DatabaseError(
+                        502,
+                        f"Supabase transport error: {type(error).__name__}",
+                    ) from error
             except httpx.HTTPError as error:
                 # Transport failures surface as handled 502s — type name
                 # only, never URLs, headers, or bodies.

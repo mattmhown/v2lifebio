@@ -6,6 +6,7 @@ $config = require __DIR__ . '/api-config.php';
 
 $dropletUrl = rtrim((string) $config['droplet_url'], '/');
 $sharedSecret = (string) $config['shared_secret'];
+$accessToken = (string) ($config['access_token'] ?? '');
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -17,6 +18,29 @@ function respond(int $status, array $payload): void
     http_response_code($status);
     echo json_encode($payload);
     exit;
+}
+
+/*
+ * Access gate (replaces Basic Auth). The PWA is opened once as
+ * https://SITE/?token=ACCESS_TOKEN; the frontend keeps the token and sends
+ * it on every call in the X-Life-Bio-Access header (a header, not a query
+ * parameter, so it never lands in web-server access logs). Fails closed:
+ * an unset or short token refuses every request.
+ */
+if (strlen($accessToken) < 15) {
+    respond(503, [
+        'detail' => 'The access token is not configured on the server.',
+        'code' => 'ACCESS_NOT_CONFIGURED',
+    ]);
+}
+
+$suppliedToken = (string) ($_SERVER['HTTP_X_LIFE_BIO_ACCESS'] ?? '');
+
+if ($suppliedToken === '' || !hash_equals($accessToken, $suppliedToken)) {
+    respond(401, [
+        'detail' => 'Access token required.',
+        'code' => 'ACCESS_DENIED',
+    ]);
 }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';

@@ -35,7 +35,32 @@
 
 <body>
   <div id="app" v-cloak>
-    <section v-if="!ready" class="splash">
+    <section v-if="locked" class="splash">
+      <div class="splash-mark">LIFE BIO<span>.</span></div>
+      <div class="eyebrow">PRIVATE LIFE ARCHIVE</div>
+
+      <form class="splash-error" @submit.prevent="unlock">
+        <p>Enter your access token to open the archive.</p>
+        <label class="field">
+          <span>Access token</span>
+          <input
+            v-model="accessInput"
+            type="password"
+            autocomplete="current-password"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            required
+          >
+        </label>
+        <p v-if="accessError" class="access-error">{{ accessError }}</p>
+        <button class="btn btn-brass" type="submit" :disabled="unlocking || !accessInput.trim()">
+          Unlock
+        </button>
+      </form>
+    </section>
+
+    <section v-else-if="!ready" class="splash">
       <div class="splash-mark">LIFE BIO<span>.</span></div>
       <div class="eyebrow">PRIVATE LIFE ARCHIVE</div>
 
@@ -130,8 +155,16 @@
             </p>
           </div>
           <div class="button-row">
-            <button class="btn btn-brass btn-small" :disabled="recoveryBusy" @click="resumeRecovery">
+            <button
+              v-if="recovery.meta.mode !== 'record'"
+              class="btn btn-brass btn-small"
+              :disabled="recoveryBusy"
+              @click="resumeRecovery"
+            >
               Reconnect &amp; continue
+            </button>
+            <button class="btn btn-ghost btn-small" :disabled="recoveryBusy" @click="saveRecovery">
+              Save now
             </button>
             <button class="btn btn-ghost btn-small" :disabled="recoveryBusy" @click="discardRecovery">
               Discard
@@ -187,7 +220,7 @@
                 @click="lobbyStartFromTopic(topic)"
               >
                 <strong>{{ topic.title }}</strong>
-                <span class="topic-why">{{ topic.why }}</span>
+                <span class="topic-why">{{ topic.prompt }}</span>
               </button>
             </div>
           </section>

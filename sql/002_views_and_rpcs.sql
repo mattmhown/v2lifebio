@@ -5,7 +5,8 @@
 
 -- ============================================================ views
 
-create or replace view era_index as
+create or replace view era_index
+with (security_invoker = true) as
 select
   e.id, e.title, e.start_year, e.end_year, e.description,
   e.baseline_status, e.created_at, e.updated_at,
@@ -14,7 +15,8 @@ from eras e
 left join moment_eras me on me.era_id = e.id
 group by e.id;
 
-create or replace view arc_index as
+create or replace view arc_index
+with (security_invoker = true) as
 select
   a.id, a.slug, a.title, a.kind, a.description, a.start_year, a.end_year,
   a.sort_order, a.created_at, a.updated_at,
@@ -25,7 +27,8 @@ left join moment_arcs ma on ma.arc_id = a.id
 left join moments m on m.id = ma.moment_id
 group by a.id;
 
-create or replace view moment_index as
+create or replace view moment_index
+with (security_invoker = true) as
 select
   m.id, m.title, m.body, m.is_turning_point, m.date_text,
   m.year_start, m.year_end, m.people, m.places, m.tags, m.anchors,
@@ -56,6 +59,7 @@ create or replace function is_uuid(value text)
 returns boolean
 language sql
 immutable
+set search_path = public, extensions, pg_temp
 as $$
   select value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
 $$;
@@ -67,6 +71,7 @@ create or replace function get_bootstrap_payload()
 returns jsonb
 language sql
 stable
+set search_path = public, extensions, pg_temp
 as $$
   select jsonb_build_object(
     'eras', coalesce((
@@ -145,7 +150,9 @@ $$;
 --
 -- p_tokens expects pre-cleaned deduplicated lowercase tokens (len >= 3,
 -- stopwords stripped in Python). When null, SQL falls back to splitting
--- p_query. Empty query (or tokens exhausted) ranks chronologically.
+-- p_query. A BLANK request (blank p_query and no p_tokens) lists
+-- chronologically; a non-blank request whose tokens are all unusable
+-- (too short / stopwords) returns [] rather than an unrelated dump.
 -- p_strict_filter = true  -> Search UI: hard era/arc/turning-point filters.
 -- p_strict_filter = false -> Context dossier: archive-wide search with a
 --   1.5x boost per matching era/arc (2.25x exact Era x Arc).
@@ -161,6 +168,7 @@ create or replace function search_moments_hybrid(
 returns jsonb
 language plpgsql
 stable
+set search_path = public, extensions, pg_temp
 as $$
 declare
   raw_tokens   text[];
@@ -178,7 +186,7 @@ begin
   select coalesce(array_agg(distinct tok), '{}')
     into clean_tokens
   from (
-    select regexp_replace(trim(tok), '[^a-z0-9]', '', 'g') as tok
+    select regexp_replace(lower(trim(tok)), '[^[:alnum:]]', '', 'g') as tok
     from unnest(raw_tokens) as u(tok)
   ) s
   where length(tok) >= 3
@@ -190,7 +198,12 @@ begin
       'are','our','out','get','got','one','two','also','because','while'
     );
 
-  empty_query := coalesce(array_length(clean_tokens, 1), 0) = 0;
+  empty_query := coalesce(btrim(p_query), '') = ''
+                 and coalesce(array_length(p_tokens, 1), 0) = 0;
+
+  if not empty_query and coalesce(array_length(clean_tokens, 1), 0) = 0 then
+    return '[]'::jsonb;
+  end if;
 
   if empty_query then
     return coalesce(jsonb_agg(to_jsonb(m) order by m.ord), '[]'::jsonb)
@@ -229,11 +242,11 @@ begin
     select
       mi.*,
       (
-        coalesce(ts_rank_cd(mi.search_tsv, tsq), 0) * 3.0
+        coalesce(ts_rank_cd(mm.search_tsv, tsq), 0) * 3.0
         + coalesce((
-            select sum(word_similarity(tok, mi.search_trgm))
+            select sum(word_similarity(tok, mm.search_trgm))
             from unnest(clean_tokens) as u(tok)
-            where word_similarity(tok, mi.search_trgm) >= 0.45
+            where word_similarity(tok, mm.search_trgm) >= 0.45
           ), 0)
       )
       * case
@@ -248,14 +261,15 @@ begin
                     where ma.moment_id = mi.id and ma.arc_id = p_arc_id)
                   then 1.5 else 1.0 end)
         end
-      ) as score
+      as score
     from moment_index mi
+    join moments mm on mm.id = mi.id
     where (
-            mi.search_tsv @@ tsq
+            mm.search_tsv @@ tsq
             or exists (
               select 1
               from unnest(clean_tokens) as u(tok)
-              where word_similarity(tok, mi.search_trgm) >= 0.45
+              where word_similarity(tok, mm.search_trgm) >= 0.45
             )
           )
       and (not p_turning_point_only or mi.is_turning_point)
@@ -270,8 +284,9 @@ begin
             where ma.moment_id = mi.id and ma.arc_id = p_arc_id))
         )
       )
-  ) m
-  limit greatest(p_limit, 1);
+    order by score desc, mi.year_start asc nulls last, mi.created_at desc
+    limit greatest(p_limit, 1)
+  ) m;
 end;
 $$;
 
@@ -294,6 +309,7 @@ create or replace function save_session(
 )
 returns jsonb
 language plpgsql
+set search_path = public, extensions, pg_temp
 as $$
 declare
   existing      sessions;
@@ -320,7 +336,9 @@ begin
     (select e.id from eras e where e.id = p_focus_era_id),
     (select a.id from arcs a where a.id = p_focus_arc_id),
     (select m.id from moments m where m.id = p_focus_moment_id),
-    p_started_at, p_ended_at, coalesce(p_transcript, '[]'::jsonb), valid_recalls
+    -- Clamp: a device clock jump must never make the save reject.
+    p_started_at, greatest(p_ended_at, p_started_at),
+    coalesce(p_transcript, '[]'::jsonb), valid_recalls
   )
   on conflict (id) do nothing;
 
@@ -331,13 +349,16 @@ $$;
 
 -- ============================================================ moment links
 
+-- A NULL array leaves that link set untouched; an array (even '{}')
+-- replaces it. Editing eras can therefore never wipe arcs, and vice versa.
 create or replace function set_moment_links(
   p_moment_id uuid,
-  p_era_ids   uuid[] default '{}',
-  p_arc_ids   uuid[] default '{}'
+  p_era_ids   uuid[] default null,
+  p_arc_ids   uuid[] default null
 )
 returns jsonb
 language plpgsql
+set search_path = public, extensions, pg_temp
 as $$
 declare
   era_count int;
@@ -347,23 +368,27 @@ begin
     raise exception 'MOMENT_NOT_FOUND';
   end if;
 
-  delete from moment_eras
-  where moment_id = p_moment_id and era_id <> all(p_era_ids);
+  if p_era_ids is not null then
+    delete from moment_eras
+    where moment_id = p_moment_id and era_id <> all(p_era_ids);
 
-  insert into moment_eras (moment_id, era_id)
-  select p_moment_id, e.id
-  from unnest(p_era_ids) as u(eid)
-  join eras e on e.id = u.eid
-  on conflict do nothing;
+    insert into moment_eras (moment_id, era_id)
+    select p_moment_id, e.id
+    from unnest(p_era_ids) as u(eid)
+    join eras e on e.id = u.eid
+    on conflict do nothing;
+  end if;
 
-  delete from moment_arcs
-  where moment_id = p_moment_id and arc_id <> all(p_arc_ids);
+  if p_arc_ids is not null then
+    delete from moment_arcs
+    where moment_id = p_moment_id and arc_id <> all(p_arc_ids);
 
-  insert into moment_arcs (moment_id, arc_id)
-  select p_moment_id, a.id
-  from unnest(p_arc_ids) as u(aid)
-  join arcs a on a.id = u.aid
-  on conflict do nothing;
+    insert into moment_arcs (moment_id, arc_id)
+    select p_moment_id, a.id
+    from unnest(p_arc_ids) as u(aid)
+    join arcs a on a.id = u.aid
+    on conflict do nothing;
+  end if;
 
   select count(*) into era_count from moment_eras where moment_id = p_moment_id;
   select count(*) into arc_count from moment_arcs where moment_id = p_moment_id;
@@ -384,6 +409,7 @@ create or replace function commit_extraction(
 )
 returns jsonb
 language plpgsql
+set search_path = public, extensions, pg_temp
 as $$
 declare
   session_row  sessions;
@@ -546,5 +572,35 @@ begin
     'committed', true,
     'created_moment_ids', to_jsonb(created_ids)
   );
+end;
+$$;
+
+-- ============================================================ access
+
+-- Only the backend (secret key -> service_role) may call these RPCs. The
+-- anon/authenticated Data API roles get nothing. Roles are checked first
+-- so the file also applies on plain Postgres.
+revoke execute on all functions in schema public from public;
+
+do $$
+declare
+  r text;
+begin
+  foreach r in array array['anon', 'authenticated'] loop
+    if exists (select 1 from pg_roles where rolname = r) then
+      execute format('revoke all on all tables in schema public from %I', r);
+      execute format('revoke execute on all functions in schema public from %I', r);
+      execute format('alter default privileges in schema public revoke all on tables from %I', r);
+      execute format('alter default privileges in schema public revoke execute on functions from %I', r);
+    end if;
+  end loop;
+
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    -- pg_trgm (word_similarity) lives in schema "extensions".
+    grant usage on schema extensions to service_role;
+    grant usage on schema public to service_role;
+    grant select, insert, update, delete on all tables in schema public to service_role;
+    grant execute on all functions in schema public to service_role;
+  end if;
 end;
 $$;

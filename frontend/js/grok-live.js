@@ -28,6 +28,8 @@
  */
 
 const PLAYBACK_DRAIN_POLL_MS = 250;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function pcm16ToBase64(int16) {
   const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
@@ -108,6 +110,7 @@ export class GrokLive {
     this.resolveActiveResponseDone = null;
 
     this.activeAssistant = null;
+    this.pendingToolCalls = 0;
     this.playbackSources = new Set();
     this.playHead = 0;
     this.playing = false;
@@ -124,7 +127,13 @@ export class GrokLive {
       context: this.context,
       targetRate: this.sampleRate,
       lowpassHz: 11000,
-      onFrame: (buffer) => this.sendAudioFrame(buffer),
+      // The worklet posts a bare ArrayBuffer: wrap it as Int16 (a raw
+      // buffer encodes to an EMPTY base64 string) and batch it into
+      // 50 ms frames instead of hundreds of tiny messages per second.
+      onFrame: (buffer) => this.mic.queueFrames(
+        new Int16Array(buffer),
+        (frame) => this.sendAudioFrame(frame),
+      ),
       onTrackEnded: () => {
         this.onStatus(
           'The microphone was interrupted. Reconnect audio to continue.',
@@ -323,6 +332,8 @@ export class GrokLive {
         this.commitAssistantTurn(
           String(message.transcript || this.activeAssistant?.text || ''),
         );
+        // Committed: interrupt() / finish() must not commit it again.
+        this.activeAssistant = null;
         this.onAssistantCaption('');
         break;
 
@@ -382,6 +393,20 @@ export class GrokLive {
     });
   }
 
+  /* Commits the latest cumulative user snapshot that never reached
+   * `.completed` (Finish tapped or socket dropped mid-sentence). The
+   * item-id guard in commitUserTurn prevents any duplicate. */
+  flushUserCapture() {
+    const pending = this.userCapture;
+
+    if (!pending || !String(pending.transcript || '').trim()) return;
+
+    this.commitUserTurn({
+      item_id: pending.item_id,
+      transcript: pending.transcript,
+    });
+  }
+
   commitAssistantTurn(text) {
     const trimmed = String(text || '').trim();
     const stoppedEarly = Boolean(this.interrupted);
@@ -414,6 +439,12 @@ export class GrokLive {
     }
 
     const topic = String(args.topic || '').trim();
+    // The backend types era_id/arc_id as UUIDs: a hallucinated
+    // non-UUID would 422 the whole lookup, so drop it instead.
+    const asUuid = (value) => (UUID_PATTERN.test(String(value || ''))
+      ? String(value)
+      : null);
+    this.pendingToolCalls += 1;
 
     // Rule 1: the dossier fetch and the CURRENT response completion are
     // awaited together BEFORE the continuation response is requested.
@@ -434,8 +465,8 @@ export class GrokLive {
         method: 'POST',
         body: {
           topic,
-          era_id: args.era_id || null,
-          arc_id: args.arc_id || null,
+          era_id: asUuid(args.era_id),
+          arc_id: asUuid(args.arc_id),
         },
       });
     })();
@@ -470,7 +501,13 @@ export class GrokLive {
         }),
       },
     });
-    this.sendJson({ type: 'response.create' });
+
+    // Every tool call of a response awaits the same completion; only the
+    // last output to land requests the single continuation response.
+    this.pendingToolCalls -= 1;
+    if (this.pendingToolCalls === 0) {
+      this.sendJson({ type: 'response.create' });
+    }
   }
 
   /* -------------------------------------------------------- playback */
@@ -589,6 +626,8 @@ export class GrokLive {
 
     this.mic?.holdMic(true);
 
+    this.flushUserCapture();
+
     // The session is ending mid-response: mark the truncated turn as
     // stopped_early before committing it.
     this.interrupted = true;
@@ -625,6 +664,8 @@ export class GrokLive {
     this.closed = true;
     clearTimeout(this.drainTimer);
     this.mic?.holdMic(true);
+
+    this.flushUserCapture();
 
     this.onDrop();
   }
