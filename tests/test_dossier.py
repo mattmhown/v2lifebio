@@ -197,3 +197,75 @@ def test_open_ended_era_reads_present():
         [],
     )
     assert "2023–present Ages 35–present" in spine
+
+
+def padded_match(index: int) -> dict:
+    """A match whose Tier 2 block is big enough that five will not fit."""
+    return {
+        "id": f"00000000-0000-4000-8000-0000000000{index:02d}",
+        "title": f"Rank {index}: the Wantirna house",
+        "body": "A line about the house. " * 24,
+        "is_turning_point": False,
+        "date_text": "around 2005",
+        "year_start": 2005,
+        "year_end": None,
+        "people": [f"Person {number}" for number in range(12)],
+        "places": ["Wantirna", "Chirnside Park"],
+        "tags": [],
+        "arcs": [],
+        "eras": [],
+    }
+
+
+def test_tier2_overflow_never_promotes_a_weaker_match():
+    """F-M4: once a match does not fit, every lower-ranked one spills too,
+    so a weaker match can never take a stronger one's place."""
+    matches = [padded_match(index) for index in range(5)]
+    dossier, recalled = build_dossier(
+        topic="the Wantirna house",
+        eras=[],
+        arcs=[],
+        matches=matches,
+        uncommitted_sessions=[],
+        include_spine=False,
+    )
+
+    tier2 = dossier.split("DEEP MATCHES:")[1].split("ALREADY RECORDED")[0]
+    tier3 = dossier.split("ALREADY RECORDED")[1]
+
+    kept = [index for index in range(5) if f"Rank {index}:" in tier2]
+    spilled = [index for index in range(5) if f"Rank {index}:" in tier3]
+
+    assert kept, "no match fitted Tier 2"
+    assert spilled, "the probe did not overflow Tier 2"
+    assert kept == list(range(len(kept))), kept
+    assert spilled == list(range(len(kept), 5)), spilled
+    assert len(tier2) <= TIER2_CAP
+    assert recalled[:len(kept)] == [matches[index]["id"] for index in kept]
+
+
+def test_momentum_card_follows_the_last_committed_session():
+    """F-M5: the momentum suggestion comes from recent_momentum, which the
+    bootstrap derives from the moments the last session actually created."""
+    eras = make_eras(10)
+    arcs = make_arcs(15)
+    cards = build_suggested_topics({
+        "eras": eras,
+        "arcs": arcs,
+        "era_arc_matrix": [],
+        "thin_stubs": [],
+        "recent_sessions": [],
+        "recent_momentum": {
+            "era_id": eras[3]["id"],
+            "arc_id": arcs[2]["id"],
+        },
+    })
+
+    momentum = [
+        card for card in cards
+        if card.get("era_id") == eras[3]["id"]
+        and card.get("arc_id") == arcs[2]["id"]
+    ]
+    assert momentum, [card["title"] for card in cards]
+    assert arcs[2]["title"] in momentum[0]["title"]
+    assert 4 <= len(cards) <= 5

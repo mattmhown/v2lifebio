@@ -32,6 +32,7 @@ export class AaiRecorder {
     this.closing = false;
     this.turns = new Map(); // turn_order -> {formatted}
     this.partial = '';
+    this.partialOrder = null;
     this.endWaiters = [];
   }
 
@@ -140,6 +141,7 @@ export class AaiRecorder {
 
       if (!message.end_of_turn) {
         this.partial = text;
+        this.partialOrder = order;
         this.onPartial(text, order);
         return;
       }
@@ -151,8 +153,15 @@ export class AaiRecorder {
       // replaces it; anything else for a known turn is a duplicate.
       if (seen && (seen.formatted || !formatted)) return;
 
-      this.partial = '';
-      this.onPartial('');
+      // Only the turn whose partial is on screen clears it: a late
+      // formatted copy of an earlier turn must not wipe the words being
+      // spoken now.
+      if (this.partialOrder === null || this.partialOrder === order) {
+        this.partial = '';
+        this.partialOrder = null;
+        this.onPartial('');
+      }
+
       this.turns.set(order, { formatted });
 
       if (text) this.onFinal(text, { order });

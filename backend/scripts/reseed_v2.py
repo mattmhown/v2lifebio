@@ -5,16 +5,17 @@ chronologically into the clean v2 database:
 
   legacy mode   -> live            (discovery / interview collapse)
   legacy focus  -> topic_directive + focus_arc_id
-                   (work -> career, people -> relationships,
-                    family -> family, beliefs -> beliefs)
+                   (work -> career, people -> relationships AND
+                    friendships, family -> family, beliefs -> beliefs)
 
 For each session, oldest first:
   1. save_session preserves the ORIGINAL session UUID and timestamps.
   2. Extraction runs against LIVE eras/arcs (canonical people/places
      accumulate cleanly across the replay).
-  3. You review the draft; commit, skip, or quit.
-  4. Every committed moment's anchors are re-verified verbatim against
-     the raw transcript — the replay refuses to finish with a failure.
+  3. You review the draft, including every anchor the extractor produced
+     that FAILED verbatim verification and any moment left with none.
+  4. Anchors are then counted against what the extractor produced, not
+     only against what survived, so a dropped quote reads as a failure.
 
 Requires SUPABASE_URL, SUPABASE_SECRET_KEY, ASSEMBLYAI_API_KEY in the
 environment (or backend/.env).
@@ -37,17 +38,18 @@ from backend import db  # noqa: E402
 from backend.assemblyai import aai  # noqa: E402
 from backend.config import settings  # noqa: E402
 from backend.main import extraction_messages  # noqa: E402
-from backend.models import Extraction  # noqa: E402
-from backend.sanitise import normalise_space, sanitise_extraction  # noqa: E402
+from backend.models import DraftExtraction, extraction_json_schema  # noqa: E402
+from backend.sanitise import quote_matches, sanitise_extraction  # noqa: E402
 
-CATEGORY_TO_ARC = {
-    "work": "career",
-    "family": "family",
-    "beliefs": "beliefs",
-    # "people" is ambiguous; it maps to relationships. There is no
-    # per-session override: re-link arcs afterwards in the moment editor.
-    "people": "relationships",
-    "turning_point": None,
+# v1's single "people" category covered partners AND friends (ADR-05),
+# so it maps to BOTH v2 arcs: the first is the session's soft focus, and
+# every arc listed is offered to the extractor for this session's moments.
+CATEGORY_TO_ARCS = {
+    "work": ["career"],
+    "family": ["family"],
+    "beliefs": ["beliefs"],
+    "people": ["relationships", "friendships"],
+    "turning_point": [],
 }
 
 
@@ -109,17 +111,21 @@ def remap_row(row: dict) -> dict:
     }
 
 
-async def arc_id_for_slug(slug: str) -> str | None:
-    if not slug:
-        return None
+async def arc_ids_for_slugs(slugs: list[str]) -> list[str]:
+    if not slugs:
+        return []
     rows = await db.db().fetch(
         "arcs",
-        params={"select": "id,slug", "slug": f"eq.{slug}"},
+        params={
+            "select": "id,slug",
+            "slug": f"in.({','.join(slugs)})",
+        },
     )
-    return rows[0]["id"] if rows else None
+    by_slug = {row["slug"]: row["id"] for row in rows}
+    return [by_slug[slug] for slug in slugs if slug in by_slug]
 
 
-def display_draft(extraction: Extraction, eras: list[dict], arcs: list[dict]) -> None:
+def display_draft(extraction, eras: list[dict], arcs: list[dict]) -> None:
     era_titles = {era["id"]: era["title"] for era in eras}
     arc_titles = {arc["id"]: arc["title"] for arc in arcs}
 
@@ -144,8 +150,14 @@ def display_draft(extraction: Extraction, eras: list[dict], arcs: list[dict]) ->
               f" | anchors: {len(moment.anchors)}")
 
 
-async def verify_anchors(session_id: str) -> tuple[int, int]:
-    """Re-verify every committed anchor verbatim against the raw transcript."""
+async def verify_anchors(session_id: str) -> tuple[int, int, list[str]]:
+    """Re-verify every STORED anchor verbatim against the raw transcript.
+
+    This is the second half of the accounting: sanitise_extraction has
+    already removed quotes that failed, so this pass alone would always
+    read 100%. The caller compares it with the number the extractor
+    PRODUCED, which is the figure the plan's Phase 3 criterion is about.
+    """
     session = await db.db().fetchrow(
         "sessions",
         params={"select": "transcript", "id": f"eq.{session_id}"},
@@ -164,14 +176,19 @@ async def verify_anchors(session_id: str) -> tuple[int, int]:
     )
 
     total = kept = 0
+    bare: list[str] = []
     for moment in moments:
-        for anchor in moment.get("anchors") or []:
+        anchors = moment.get("anchors") or []
+        if not anchors:
+            bare.append(moment.get("title", "(untitled)"))
+        for anchor in anchors:
             total += 1
-            source = owner_turns.get(anchor.get("turn"))
-            quote = normalise_space(anchor.get("quote", ""))
-            if source and quote.lower() in normalise_space(source).lower():
+            if quote_matches(
+                anchor.get("quote", ""),
+                owner_turns.get(anchor.get("turn")) or "",
+            ):
                 kept += 1
-    return kept, total
+    return kept, total, bare
 
 
 async def replay_session(row: dict, index: int, total: int) -> bool:
@@ -190,15 +207,16 @@ async def replay_session(row: dict, index: int, total: int) -> bool:
         print("  already committed — skipping")
         return True
     else:
+        arc_ids = await arc_ids_for_slugs(
+            CATEGORY_TO_ARCS.get(row["category"], [])
+        )
         await db.db().rpc(
             "save_session",
             {
                 "p_session_id": row["session_id"],
                 "p_mode": row["mode"],
                 "p_topic_directive": row["topic_directive"],
-                "p_focus_arc_id": await arc_id_for_slug(
-                    CATEGORY_TO_ARC.get(row["category"])
-                ),
+                "p_focus_arc_id": arc_ids[0] if arc_ids else None,
                 "p_started_at": row["started_at"],
                 "p_ended_at": row["ended_at"],
                 "p_transcript": row["transcript"],
@@ -221,17 +239,39 @@ async def replay_session(row: dict, index: int, total: int) -> bool:
             return True
 
         raw = await aai.extract(
-            Extraction.model_json_schema(),
+            extraction_json_schema(),
             await extraction_messages(session),
         )
-        extraction = Extraction.model_validate(raw)
+        extraction = DraftExtraction.model_validate(raw).as_extraction()
         eras, arcs = await asyncio.gather(
             db.db().fetch("era_index", params={"select": "*"}),
             db.db().fetch("arc_index", params={"select": "*"}),
         )
-        extraction = sanitise_extraction(extraction, session, eras, arcs)
+        extraction, anchors = sanitise_extraction(
+            extraction, session, eras, arcs
+        )
 
         display_draft(extraction, eras, arcs)
+
+        print(f"\n  anchors: extractor produced {anchors.produced}, "
+              f"{anchors.kept} verified verbatim, "
+              f"{anchors.dropped_count} dropped")
+        for entry in anchors.dropped:
+            print(f"    DROPPED turn {entry['turn']} "
+                  f"({entry['reason']}): \"{entry['quote'][:70]}\"")
+        bare_now = [
+            moment.title for moment in extraction.moments
+            if not moment.anchors
+        ]
+        if bare_now:
+            print("    !!! these moments have NO verbatim anchor left: "
+                  + "; ".join(bare_now))
+        no_arc = [
+            moment.title for moment in extraction.moments
+            if not moment.arc_refs
+        ]
+        if no_arc:
+            print("    !!! these moments have NO arc: " + "; ".join(no_arc))
 
         answer = input(
             "\n  [c]ommit / [r]e-extract / [s]kip / [q]uit? "
@@ -245,13 +285,23 @@ async def replay_session(row: dict, index: int, total: int) -> bool:
                     "p_extraction": extraction.model_dump(mode="json"),
                 },
             )
-            kept, anchors_total = await verify_anchors(row["session_id"])
-            status = "OK" if kept == anchors_total else "FAILED"
-            print(f"  committed. verbatim anchors: {kept}/{anchors_total}"
-                  f" [{status}]")
-            if kept != anchors_total:
-                print("  !!! anchor verification failed — inspect this "
-                      "session in Proofing Studio")
+            kept, stored, bare = await verify_anchors(row["session_id"])
+            # Measured against what the extractor PRODUCED, so a session
+            # whose quotes were dropped before the insert still reads as
+            # a failure (plan Phase 3 acceptance).
+            status = (
+                "OK"
+                if kept == stored == anchors.produced and not bare
+                else "FAILED"
+            )
+            print(f"  committed. verbatim anchors: {kept}/{stored} stored, "
+                  f"{anchors.produced} produced by the extractor "
+                  f"[{status}]")
+            if status == "FAILED":
+                print("  !!! anchor verification incomplete — "
+                      f"{anchors.dropped_count} quote(s) dropped, "
+                      f"{len(bare)} moment(s) with no anchor. Inspect "
+                      "this session in Proofing Studio.")
             return True
         if answer == "r":
             continue
@@ -287,7 +337,9 @@ async def maybe_create_storyline_arcs() -> None:
         )
         print(f"  created: {title}")
 
-    print("  (link moments to storylines in Proofing Studio)")
+    print("  (created storylines are offered to the extractor from the\n"
+          "   next session on; to link moments already committed, open\n"
+          "   each one in Search -> moment editor and tick the arc)")
 
 
 async def main() -> int:

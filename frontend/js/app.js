@@ -17,7 +17,7 @@ import {
 import { GrokLive } from './grok-live.js';
 import { AaiRecorder } from './aai-record.js';
 
-const BUILD_ID = '2026-12-08b-v2-river';
+const BUILD_ID = '2026-12-08c-v2-river';
 const SUMMARY_POLL_LIMIT = 360000;
 const DEFAULT_SESSION_SECONDS = 600;
 const RECONNECT_TURNS = 8;
@@ -48,6 +48,20 @@ const orderedYears = (start, end) => (
 
 const isUuid = (value) => UUID_PATTERN.test(String(value || ''));
 
+const normaliseSpace = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+
+/*
+ * The one provenance rule, the same one backend/sanitise.py applies:
+ * whitespace-normalised, case-insensitive substring of the cited turn.
+ * Proofing checks every anchor with it so a quote that no longer matches
+ * is shown as broken instead of disappearing at commit (invariant 5).
+ */
+const quoteMatches = (quote, source) => {
+  const cleaned = normaliseSpace(quote);
+  if (!cleaned) return false;
+  return normaliseSpace(source).toLowerCase().includes(cleaned.toLowerCase());
+};
+
 const ICONS = {
   story:
     '<path d="M12 5.4C10 3.9 7.3 3.5 4.5 3.9v14.4c2.8-.4 5.5 0 7.5 1.5 2-1.5 4.7-1.9 7.5-1.5V3.9c-2.8-.4-5.5 0-7.5 1.5z" /><path d="M12 5.4v14.4" />',
@@ -75,6 +89,8 @@ const ICONS = {
     '<rect x="5" y="10.5" width="14" height="10" rx="2.5" /><path d="M8.5 10.5v-3a3.5 3.5 0 0 1 7 0v3" />',
   shieldCheck:
     '<path d="M12 3 5 5.8v5.4c0 4.4 3 7.6 7 9.3 4-1.7 7-4.9 7-9.3V5.8z" /><path d="m9 11.6 2.1 2.1 4.2-4.2" />',
+  alert:
+    '<path d="M12 4.2 2.9 19.8h18.2z" /><path d="M12 9.8v4.6" /><path d="M12 17.2h.01" />',
   stopSquare:
     '<rect x="5.5" y="5.5" width="13" height="13" rx="2.5" />',
   pin:
@@ -590,6 +606,7 @@ const CaptureConsole = {
     capture: { type: Object, required: true },
     timeLabel: { type: String, required: true },
     bargeIn: { type: Boolean, default: false },
+    recoveryOk: { type: Boolean, default: true },
   },
   emits: [
     'finish',
@@ -681,10 +698,12 @@ const CaptureConsole = {
         <div class="capture-timer" :class="timeTone">{{ timeLabel }}</div>
       </header>
 
-      <div class="safety-strip" :class="{ pulsing: recoveryPulse }">
-        <span class="safety-left">
+      <div class="safety-strip" :class="{ pulsing: recoveryPulse && recoveryOk }">
+        <span class="safety-left" :class="{ failed: !recoveryOk }">
           <span class="safety-dot" aria-hidden="true"></span>
-          Local recovery active
+          {{ recoveryOk
+            ? 'Local recovery active'
+            : 'Local recovery unavailable — finish to save' }}
         </span>
 
         <span class="safety-right">
@@ -1017,6 +1036,7 @@ const app = Vue.createApp({
 
       capture: null,
       timer: null,
+      liveErrorTimer: null,
       bargeIn: false,
 
       session: null,
@@ -1026,6 +1046,7 @@ const app = Vue.createApp({
       summaryBusy: false,
       summaryError: '',
       summaryPoll: null,
+      droppedAnchors: [],
 
       moment: null,
       momentDraft: null,
@@ -1035,6 +1056,7 @@ const app = Vue.createApp({
 
       recovery: null,
       recoverySaving: false,
+      recoveryFailed: false,
 
       toasts: [],
       toastSequence: 0,
@@ -1166,6 +1188,57 @@ const app = Vue.createApp({
 
     transcriptLocked() {
       return this.session?.status === 'committed';
+    },
+
+    /* Turn index -> text, for the owner's turns only: the same basis
+       backend/sanitise.py uses when it verifies an anchor. */
+    ownerTurns() {
+      const map = new Map();
+      (this.session?.transcript || []).forEach((turn, index) => {
+        if (turn.speaker !== 'user') return;
+        map.set(Number.isInteger(turn.i) ? turn.i : index, turn.text || '');
+      });
+      return map;
+    },
+
+    /* Everything the owner should know before this draft is committed. */
+    draftWarnings() {
+      const draft = this.summaryDraft;
+      if (!draft) return [];
+
+      let broken = 0;
+      const bare = [];
+      const arcless = [];
+
+      for (const moment of draft.moments) {
+        const title = moment.title.trim() || 'an untitled moment';
+        broken += this.anchorChecks(moment).filter((check) => !check.ok).length;
+        if (!moment.anchors.length) bare.push(title);
+        if (!moment.arc_refs.length) arcless.push(title);
+      }
+
+      const warnings = [];
+
+      if (broken) {
+        warnings.push(
+          `${broken} source ${broken === 1 ? 'quote is' : 'quotes are'} no ` +
+          'longer word-for-word in the transcript and will not be saved.',
+        );
+      }
+      if (bare.length) {
+        warnings.push(
+          `No source quote for ${bare.join(', ')} — nothing ties ` +
+          `${bare.length === 1 ? 'it' : 'them'} back to his words.`,
+        );
+      }
+      if (arcless.length) {
+        warnings.push(
+          `No storyline arc for ${arcless.join(', ')} — ` +
+          `${arcless.length === 1 ? 'it' : 'they'} will be hard to find again.`,
+        );
+      }
+
+      return warnings;
     },
 
     showInstallCard() {
@@ -1495,9 +1568,13 @@ const app = Vue.createApp({
       });
     },
 
+    /*
+     * Targets only, no hand-written directive: the backend derives the
+     * topic from the same era and arc, so a cell, a card and an era row
+     * aimed at the same place all give the same dossier.
+     */
     startMatrixCell(era, arc) {
       this.startFocusedCapture('live', {
-        topic_directive: `${arc.title} during ${era.title}`,
         era_id: era.id,
         arc_id: arc.id,
       });
@@ -1978,21 +2055,23 @@ const app = Vue.createApp({
           onUserPartial: (text) => {
             if (this.capture) this.capture.partial = text;
           },
-          onUserFinal: (text) => {
+          onUserFinal: (text, { seq } = {}) => {
             if (!this.capture) return;
             this.capture.partial = '';
-            this.appendTurn('user', text);
+            this.appendTurn('user', text, { seq });
           },
           onAssistantCaption: (text) => {
             if (this.capture) this.capture.assistantPartial = text;
           },
-          onAssistantFinal: (text, { stopped }) => {
-            this.appendTurn('assistant', text, { stopped_early: stopped });
+          onAssistantFinal: (text, { stopped, seq } = {}) => {
+            this.appendTurn('assistant', text, { stopped_early: stopped, seq });
           },
           onAssistantStopped: () => this.markLastAssistantStopped(),
           onSpeaking: (speaking) => this.handleRubiSpeaking(speaking),
+          onTurnBegin: () => this.reserveTurnSeq(),
           onToolCall: (args) => this.loadTopicContext(args),
           onDrop: (reason) => this.handleLiveDrop(reason),
+          onError: (detail) => this.showLiveError(detail),
         },
       });
     },
@@ -2043,6 +2122,35 @@ const app = Vue.createApp({
 
       capture.statusKind = speaking ? 'speaking' : 'listening';
       capture.status = speaking ? 'Rubi is speaking…' : this.listeningStatus();
+    },
+
+    /*
+     * A turn's place in the transcript is reserved when it STARTS, so a
+     * user transcript that lands after Rubi's reply is still stored in
+     * speaking order (ADR-08).
+     */
+    reserveTurnSeq() {
+      return this.capture ? this.capture.nextSeq++ : null;
+    },
+
+    /* A voice-service error the socket survived: say so on screen. */
+    showLiveError(detail) {
+      const capture = this.capture;
+      if (!capture || capture.finishing || capture.phase !== 'active') return;
+
+      clearTimeout(this.liveErrorTimer);
+      const message = `${detail} Keep talking — your words are still being saved.`;
+      capture.statusKind = 'error';
+      capture.status = message;
+
+      this.liveErrorTimer = setTimeout(() => {
+        const live = this.capture;
+        if (!live || live.status !== message || live.phase !== 'active') return;
+        live.statusKind = live.rubi_speaking ? 'speaking' : 'listening';
+        live.status = live.rubi_speaking
+          ? 'Rubi is speaking…'
+          : this.listeningStatus();
+      }, 6000);
     },
 
     async loadTopicContext(args = {}) {
@@ -2331,15 +2439,22 @@ const app = Vue.createApp({
       const clean = String(text || '').trim();
       if (!capture || !clean) return null;
 
+      const reserved = Number.isFinite(extra.seq) ? extra.seq : null;
       const turn = {
-        seq: capture.nextSeq++,
+        seq: reserved === null ? capture.nextSeq++ : reserved,
+        at: new Date().toISOString(),
         speaker,
         text: clean,
         stopped_early: Boolean(extra.stopped_early),
       };
       if (extra.order !== undefined) turn.order = extra.order;
 
-      capture.transcript.push(turn);
+      // Insert by reserved slot, not arrival: a user transcript can land
+      // after the reply it prompted. Nothing moves in the common case.
+      const after = capture.transcript.findIndex((item) => item.seq > turn.seq);
+      if (after === -1) capture.transcript.push(turn);
+      else capture.transcript.splice(after, 0, turn);
+
       this.persistTurn(turn);
       return turn;
     },
@@ -2373,14 +2488,21 @@ const app = Vue.createApp({
       const capture = this.capture;
       if (!capture) return;
 
+      const live = engine?.live || null;
+
       if (capture.assistantPartial.trim()) {
-        this.appendTurn('assistant', capture.assistantPartial, { stopped_early: true });
+        this.appendTurn('assistant', capture.assistantPartial, {
+          stopped_early: true,
+          seq: live?.active?.seq,
+        });
       }
       capture.assistantPartial = '';
 
       if (capture.partial.trim()) {
         const order = capture.partial_order;
-        this.appendTurn('user', capture.partial, order === null ? {} : { order });
+        const extra = order === null ? {} : { order };
+        if (live && live.userSeq !== null) extra.seq = live.userSeq;
+        this.appendTurn('user', capture.partial, extra);
       }
       capture.partial = '';
       capture.partial_order = null;
@@ -2430,6 +2552,7 @@ const app = Vue.createApp({
         .then(work)
         .catch((error) => {
           console.warn('Local recovery write failed:', error);
+          this.recoveryFailed = true;
           if (recoveryWarned) return;
           recoveryWarned = true;
           this.toast(
@@ -2476,6 +2599,12 @@ const app = Vue.createApp({
         stopped_early: Boolean(turn.stopped_early),
       }));
 
+      const lastSpoken = turns
+        .map((turn) => turn.at)
+        .filter(Boolean)
+        .sort()
+        .pop() || null;
+
       try {
         const saved = await this.saveRawSession({
           session_id: meta.session_id,
@@ -2485,6 +2614,7 @@ const app = Vue.createApp({
           focus_arc_id: meta.focus_arc_id || null,
           focus_moment_id: meta.focus_moment_id || null,
           started_at: meta.started_at,
+          ended_at: lastSpoken,
           transcript,
           recalled_moment_ids: meta.recalled_moment_ids || [],
         });
@@ -2616,7 +2746,9 @@ const app = Vue.createApp({
           focus_arc_id: source.focus_arc_id || null,
           focus_moment_id: source.focus_moment_id || null,
           started_at: source.started_at,
-          ended_at: new Date().toISOString(),
+          // A session recovered days later still ended when he stopped
+          // talking, not when the copy was saved.
+          ended_at: source.ended_at || new Date().toISOString(),
           transcript: source.transcript.map((turn) => ({
             speaker: turn.speaker,
             text: turn.text,
@@ -2655,6 +2787,7 @@ const app = Vue.createApp({
       this.summaryBusy = false;
       this.summaryDraft = null;
       this.summaryTab = 'extraction';
+      this.droppedAnchors = [];
 
       try {
         this.session = await api(`/v1/sessions/${encodeURIComponent(id)}`);
@@ -2840,6 +2973,39 @@ const app = Vue.createApp({
       this.expandedDraftMoments = {};
     },
 
+    /* One {anchor, ok, label} per anchor, checked against the transcript. */
+    anchorChecks(moment) {
+      return (moment.anchors || []).map((anchor) => {
+        const source = this.ownerTurns.get(anchor.turn);
+
+        if (source === undefined) {
+          return {
+            anchor,
+            ok: false,
+            label: `No turn ${anchor.turn} from you in this transcript`,
+          };
+        }
+
+        if (!quoteMatches(anchor.quote, source)) {
+          return {
+            anchor,
+            ok: false,
+            label: `Not word-for-word in turn ${anchor.turn}`,
+          };
+        }
+
+        return { anchor, ok: true, label: `Verified · Turn ${anchor.turn}` };
+      });
+    },
+
+    brokenAnchorCount(moment) {
+      return this.anchorChecks(moment).filter((check) => !check.ok).length;
+    },
+
+    removeDraftAnchor(moment, index) {
+      moment.anchors.splice(index, 1);
+    },
+
     validateSummaryDraft() {
       const draft = this.summaryDraft;
       const proposalIds = draft.era_proposals.map((era) => era.temp_id.trim());
@@ -2916,7 +3082,15 @@ const app = Vue.createApp({
         return;
       }
 
+      // Provenance gaps are never saved silently: the owner is told what
+      // will be lost and chooses (invariant 5, plan 5.4.2).
+      const warnings = this.draftWarnings;
+      if (warnings.length && !window.confirm(
+        `${warnings.join('\n\n')}\n\nSave to the archive anyway?`,
+      )) return;
+
       this.summaryBusy = true;
+      this.droppedAnchors = [];
 
       try {
         let result = null;
@@ -2967,7 +3141,18 @@ const app = Vue.createApp({
           await this.loadBootstrap();
         }
 
-        this.toast('Saved to Life Bio', 'success');
+        this.droppedAnchors = result?.dropped_anchors?.dropped || [];
+
+        if (this.droppedAnchors.length) {
+          this.toast(
+            `Saved, but ${this.droppedAnchors.length} source ` +
+            `${this.droppedAnchors.length === 1 ? 'quote' : 'quotes'} ` +
+            'could not be verified and were not stored.',
+            'info',
+          );
+        } else {
+          this.toast('Saved to Life Bio', 'success');
+        }
       } catch (error) {
         this.toast(error.message, 'error');
       } finally {
@@ -3094,4 +3279,10 @@ const app = Vue.createApp({
 
 app.config.globalProperties.icon = icon;
 app.config.globalProperties.arcIcon = arcIcon;
-app.mount('#app');
+
+/*
+ * The mounted root, published deliberately. The end-to-end harness drives
+ * the app through it instead of reaching into Vue's internals, which are
+ * not a contract and change between builds.
+ */
+window.__lifebio = app.mount('#app');

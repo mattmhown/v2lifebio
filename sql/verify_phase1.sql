@@ -160,7 +160,75 @@ where start_year <= extract(year from now())::int
   and (end_year is null or end_year >= extract(year from now())::int);
 -- EXPECT: >= 1
 
+-- ===== A14: thin_stubs are ordered SHORTEST body first (plan 4.1.3) =====
+insert into moments (id, title, body) values
+  ('aaaa1111-1111-4111-8111-111111111111', 'Long stub', repeat('x', 200)),
+  ('aaaa2222-2222-4222-8222-222222222222', 'Short stub', 'tiny')
+on conflict (id) do nothing;
+update moments set updated_at = now() - interval '5 days'
+where id = 'aaaa1111-1111-4111-8111-111111111111';
+select jsonb_path_query_array(get_bootstrap_payload(), '$.thin_stubs[*].title')
+       as stub_order;
+-- EXPECT: "Short stub" first, "Long stub" after it — length, not updated_at.
+
+-- ===== A15: recent_momentum comes from the last committed session's links =====
+select save_session(
+  '33333333-3333-4333-8333-333333333333', 'live', 'momentum',
+  null, null, null, now() - interval '9 minutes', now(),
+  '[{"i":0,"speaker":"user","text":"I started Shine Tech"}]'::jsonb, '{}'
+) ->> 'status';
+select commit_extraction(
+  '33333333-3333-4333-8333-333333333333',
+  jsonb_build_object(
+    'summary', 'momentum test',
+    'era_proposals', '[]'::jsonb,
+    'baseline_era_refs', '[]'::jsonb,
+    'moments', jsonb_build_array(jsonb_build_object(
+      'title', 'Street sweepers',
+      'body', 'I bought two street sweepers.',
+      'is_turning_point', true,
+      'era_refs', jsonb_build_array((select id from eras where start_year = 2006)),
+      'arc_refs', jsonb_build_array((select id from arcs where slug = 'career')),
+      'anchors', jsonb_build_array(
+        jsonb_build_object('turn', 0, 'quote', 'Shine Tech'))
+    ))
+  )
+) ->> 'committed';
+select
+  (select title from eras
+   where id = ((get_bootstrap_payload() -> 'recent_momentum' ->> 'era_id')::uuid))
+    as momentum_era,
+  (select title from arcs
+   where id = ((get_bootstrap_payload() -> 'recent_momentum' ->> 'arc_id')::uuid))
+    as momentum_arc;
+-- EXPECT: 'Ages 18–23: ...' | 'Career & Business' — derived from the committed
+-- moment's own era/arc links, never from sessions.focus_*.
+
+-- ===== A16: baseline_era_refs may name an APPROVED era proposal =====
+select save_session(
+  '55555555-5555-4555-8555-555555555555', 'live', 'proposal baseline',
+  null, null, null, now(), now(),
+  '[{"i":0,"speaker":"user","text":"x"}]'::jsonb, '{}'
+) ->> 'status';
+select commit_extraction(
+  '55555555-5555-4555-8555-555555555555',
+  '{"summary": "x",
+    "era_proposals": [{"temp_id": "p9", "title": "Ancestry",
+                       "start_year": 1890, "end_year": 1920,
+                       "description": null}],
+    "moments": [], "baseline_era_refs": ["p9"]}'::jsonb
+) ->> 'committed';
+select title, baseline_status from eras where start_year = 1890;
+-- EXPECT: 'Ancestry' | 'baselined' — the temp_id resolved through era_map.
+
 -- ===== Cleanup =====
 delete from sessions where id in ('22222222-2222-4222-8222-222222222222',
-                                  '44444444-4444-4444-8444-444444444444');
-delete from moments where id = '11111111-1111-4111-8111-111111111111';
+                                  '33333333-3333-4333-8333-333333333333',
+                                  '44444444-4444-4444-8444-444444444444',
+                                  '55555555-5555-4555-8555-555555555555');
+delete from moments where id in ('11111111-1111-4111-8111-111111111111',
+                                 'aaaa1111-1111-4111-8111-111111111111',
+                                 'aaaa2222-2222-4222-8222-222222222222');
+delete from moments where source_session_id is null
+  and title in ('Street sweepers');
+delete from eras where start_year = 1890 and end_year = 1920;

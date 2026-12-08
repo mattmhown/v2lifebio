@@ -9,8 +9,11 @@
  *   session_meta  — written once at session start; updated only when the
  *                   recalled moment ids or the timer checkpoint change.
  *                   Never holds voice tokens or prepared session secrets.
- *   session_turns — one small {session_id, seq, speaker, text,
- *                   stopped_early} row appended per finalised turn.
+ *   session_turns — one small {session_id, seq, at, speaker, text,
+ *                   stopped_early} row appended per finalised turn. seq is
+ *                   the turn's reserved place in the conversation, so the
+ *                   recovered transcript is in speaking order; `at` is when
+ *                   it was spoken, which dates a recovered session.
  */
 
 export const API_ENDPOINT = './api.php';
@@ -155,6 +158,7 @@ export const recoveryStore = {
     tx.objectStore(TURNS).put(plain({
       session_id: sessionId,
       seq: turn.seq,
+      at: turn.at || new Date().toISOString(),
       speaker: turn.speaker,
       text: turn.text,
       stopped_early: Boolean(turn.stopped_early),

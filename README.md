@@ -239,9 +239,10 @@ Deleted from v1 and gone from v2: every `CARTESIA_*` variable, the
 
 ```
 python3 -m pytest -q                  # from the repo root
-python3 -c "import backend.main"      # 19 /v1 routes + /health
+python3 -c "import backend.main"      # 25 /v1 routes + /health
 node --check frontend/js/*.js frontend/sw.js frontend/pcm-worklet.js
 node tests/e2e/run.js                 # frontend on a mocked API (see tests/e2e/README.md)
+node tests/e2e/driver.js              # grok-live.js alone, fake socket and mic
 ```
 
 ---

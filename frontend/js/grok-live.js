@@ -8,26 +8,35 @@
  *   function_call_output + response.create are sent.
  * - Input transcripts are cumulative snapshots (.updated replaces the
  *   partial); user turns commit on .completed, deduplicated by item_id.
- *   Turns are recorded in the order their transcripts arrive.
+ * - Turns are recorded in the order they were SPOKEN, not the order their
+ *   transcripts arrive: a slot is reserved through onTurnBegin the moment
+ *   speech starts (or a response is created), and the final carries it.
+ * - The glossary's key terms are sent with the input transcription config
+ *   so Australian proper nouns are heard correctly (ADR-08).
  * - Safe half-duplex by default: one mic rule (updateMic) holds the owner's
  *   frames while Rubi has the floor (v1's holdMicrophone). Interrupt stops
  *   every scheduled buffer, sends response.cancel and marks the turn
  *   stopped early. The optional headphones mode keeps the mic open and
  *   cancels playback on input_audio_buffer.speech_started.
- * - Finish drains first: Rubi stops, and the owner's last words get a
- *   bounded wait to be transcribed before the socket closes.
+ * - Finish drains first: Rubi stops, the input buffer is committed so the
+ *   owner's last words are endpointed rather than left to voice detection,
+ *   and their transcript gets a bounded wait before the socket closes.
  * - An unexpected close is reported as a drop so the app can freeze the
  *   timer and offer Reconnect & Continue or Finish & Save Now.
  *
- * Handlers: onUserPartial(text), onUserFinal(text), onAssistantCaption(text),
- * onAssistantFinal(text, {stopped}), onAssistantStopped(), onSpeaking(bool),
- * onToolCall(args) -> Promise<string>, onDrop(reason).
+ * Handlers: onUserPartial(text), onUserFinal(text, {seq}),
+ * onAssistantCaption(text), onAssistantFinal(text, {stopped, seq}),
+ * onAssistantStopped(), onSpeaking(bool), onTurnBegin() -> seq,
+ * onToolCall(args) -> Promise<string>, onDrop(reason), onError(detail).
  */
 
 const SETUP_TIMEOUT_MS = 20000;
 const RATE = 24000;
 const DRAIN_POLL_MS = 40;
 const FINISH_TRANSCRIPT_WAIT_MS = 1500;
+// response.created normally follows response.create within a second. If it
+// never comes, the mic must not stay held (plan 6.2 rule 5).
+const RESPONSE_START_TIMEOUT_MS = 6000;
 const TOOL_FALLBACK =
   '(The archive could not be reached. Continue from the conversation ' +
   'alone; do not invent recorded details.)';
@@ -66,8 +75,10 @@ export class GrokLive {
       onAssistantFinal: noop,
       onAssistantStopped: noop,
       onSpeaking: noop,
+      onTurnBegin: () => null,
       onToolCall: async () => TOOL_FALLBACK,
       onDrop: noop,
+      onError: noop,
       ...handlers,
     };
 
@@ -82,14 +93,17 @@ export class GrokLive {
     this.drainDeadline = 0;
 
     this.responses = new Map(); // response id -> entry
-    this.active = null; // {id, caption, committed, entry}
+    this.active = null; // {id, seq, caption, committed, entry}
     this.cancelled = new Set();
-    this.toolPending = 0;
+    this.pendingTools = new Set(); // {cancelled} per in-flight tool call
     this.speaking = false;
     this.requested = false; // response.create sent, response.created not yet
+    this.requestTimer = null;
 
     this.userItems = new Set();
     this.userTurnOpen = false;
+    this.userSeq = null; // reserved slot for the turn being spoken
+    this.audioSinceFinal = false; // owner's frames sent, not yet transcribed
   }
 
   connect() {
@@ -124,7 +138,7 @@ export class GrokLive {
             audio: {
               input: {
                 format: { type: 'audio/pcm', rate: RATE },
-                transcription: {},
+                transcription: this.transcription(),
               },
               output: { format: { type: 'audio/pcm', rate: RATE } },
             },
@@ -177,6 +191,18 @@ export class GrokLive {
     });
   }
 
+  /*
+   * Suburb and family names the archive already knows, so speech-to-text
+   * hears "Mooroolbark" rather than a guess (plan Phase 0 / ADR-08). The
+   * key is omitted entirely when the glossary is empty.
+   */
+  transcription() {
+    const keyterms = (this.prep.keyterms || [])
+      .map((term) => String(term || '').trim())
+      .filter(Boolean);
+    return keyterms.length ? { keyterms } : {};
+  }
+
   /** greet=true asks Rubi to open; a reconnect continues without one. */
   start({ greet }) {
     if (greet) this.requestResponse();
@@ -184,8 +210,21 @@ export class GrokLive {
   }
 
   requestResponse() {
-    this.send({ type: 'response.create' });
+    clearTimeout(this.requestTimer);
+
+    if (!this.send({ type: 'response.create' })) {
+      // The socket is gone; holding the mic for a response that can never
+      // arrive would mute the owner for the rest of the session.
+      this.requested = false;
+      this.updateMic();
+      return;
+    }
+
     this.requested = true;
+    this.requestTimer = setTimeout(() => {
+      this.requested = false;
+      this.updateMic();
+    }, RESPONSE_START_TIMEOUT_MS);
     this.updateMic();
   }
 
@@ -201,7 +240,12 @@ export class GrokLive {
 
   sendAudio(frame) {
     if (!this.ready || this.closing) return;
-    this.send({ type: 'input_audio_buffer.append', audio: base64FromInt16(frame) });
+    if (this.send({
+      type: 'input_audio_buffer.append',
+      audio: base64FromInt16(frame),
+    })) {
+      this.audioSinceFinal = true;
+    }
   }
 
   /*
@@ -211,10 +255,24 @@ export class GrokLive {
    */
   updateMic() {
     const rubiHasFloor =
-      this.toolPending > 0 || (!this.bargeIn && (this.requested || this.speaking));
+      this.toolHolding() || (!this.bargeIn && (this.requested || this.speaking));
 
     if (this.closing || rubiHasFloor) this.capture.hold();
     else this.capture.open();
+  }
+
+  /** True while a tool call that will still be answered is in flight. */
+  toolHolding() {
+    for (const pending of this.pendingTools) {
+      if (!pending.cancelled) return true;
+    }
+    return false;
+  }
+
+  /** Reserve this turn's place in the transcript the moment it starts. */
+  beginTurn() {
+    const seq = this.h.onTurnBegin();
+    return Number.isFinite(seq) ? seq : null;
   }
 
   /* --------------------------------------------------------- events */
@@ -245,10 +303,11 @@ export class GrokLive {
       case 'response.output_audio_transcript.done': {
         if (this.isCancelled(responseId) || !this.active) return;
         const text = String(message.transcript || this.active.caption || '').trim();
+        const seq = this.active.seq;
         this.active.committed = true;
         this.active.caption = '';
         this.h.onAssistantCaption('');
-        if (text) this.h.onAssistantFinal(text, { stopped: false });
+        if (text) this.h.onAssistantFinal(text, { stopped: false, seq });
         break;
       }
 
@@ -261,14 +320,14 @@ export class GrokLive {
         break;
 
       case 'input_audio_buffer.speech_started':
-        this.userTurnOpen = true;
+        this.openUserTurn();
         if (this.bargeIn && this.speaking) this.interrupt();
         break;
 
       case 'conversation.item.input_audio_transcription.updated': {
         // Cumulative snapshot: always replace, never append.
         const text = String(message.transcript || '');
-        if (text.trim()) this.userTurnOpen = true;
+        if (text.trim()) this.openUserTurn();
         this.h.onUserPartial(text);
         break;
       }
@@ -277,17 +336,31 @@ export class GrokLive {
         this.onUserCompleted(message.item_id, message.transcript);
         break;
 
-      case 'error':
-        // Logged, not surfaced: a fatal problem closes the socket, which
-        // the app handles as a drop. A failed request must not leave the
-        // owner muted, so the floor goes back to them.
-        console.warn('Grok Voice:', message.error?.message || message.error || message);
+      case 'error': {
+        // A fatal problem closes the socket, which the app handles as a
+        // drop. A failed request must not leave the owner muted, so the
+        // floor goes back to them, and the failure is shown on screen
+        // rather than only in the console.
+        const detail = message.error?.message || 'The voice service reported an error.';
+        console.warn('Grok Voice:', message.error || message);
+        clearTimeout(this.requestTimer);
         this.requested = false;
         if (!this.active || this.active.entry.finished) this.updateMic();
+        // While finishing, the buffer commit drain() sends can be refused
+        // when nothing is buffered; that is expected, not news.
+        if (!this.finishing && !this.closing) this.h.onError(String(detail));
         break;
+      }
 
       default:
         break;
+    }
+  }
+
+  openUserTurn() {
+    if (!this.userTurnOpen) {
+      this.userTurnOpen = true;
+      if (this.userSeq === null) this.userSeq = this.beginTurn();
     }
   }
 
@@ -297,6 +370,7 @@ export class GrokLive {
 
   onResponseCreated(id) {
     this.requested = false;
+    clearTimeout(this.requestTimer);
     clearTimeout(this.drainTimer);
 
     let resolve;
@@ -304,7 +378,7 @@ export class GrokLive {
     const entry = { done, resolve, finished: false };
     if (id) this.responses.set(id, entry);
 
-    this.active = { id, caption: '', committed: false, entry };
+    this.active = { id, seq: this.beginTurn(), caption: '', committed: false, entry };
     this.setSpeaking(true);
   }
 
@@ -321,6 +395,7 @@ export class GrokLive {
       if (!this.active.committed && this.active.caption.trim()) {
         this.h.onAssistantFinal(this.active.caption.trim(), {
           stopped: this.isCancelled(id),
+          seq: this.active.seq,
         });
         this.h.onAssistantCaption('');
       }
@@ -334,10 +409,13 @@ export class GrokLive {
     if (itemId && this.userItems.has(itemId)) return;
     if (itemId) this.userItems.add(itemId);
 
+    const seq = this.userSeq;
     this.userTurnOpen = false;
+    this.userSeq = null;
+    this.audioSinceFinal = false;
     this.h.onUserPartial('');
     const text = String(transcript || '').trim();
-    if (text) this.h.onUserFinal(text);
+    if (text) this.h.onUserFinal(text, { seq });
   }
 
   /* ------------------------------------------------------- tool call */
@@ -356,7 +434,8 @@ export class GrokLive {
       args = {};
     }
 
-    this.toolPending += 1;
+    const pending = { cancelled: false };
+    this.pendingTools.add(pending);
     this.updateMic();
 
     const dossierPromise = Promise.resolve()
@@ -367,9 +446,15 @@ export class GrokLive {
     // awaited together, then the continuation is sent.
     const [dossierText] = await Promise.all([dossierPromise, activeResponseDone]);
 
-    this.toolPending -= 1;
-    if (this.closing || this.finishing || !this.ready) return;
+    this.pendingTools.delete(pending);
+    if (this.closing || this.finishing || !this.ready) {
+      this.updateMic();
+      return;
+    }
 
+    // The call is always answered, even when the owner interrupted while it
+    // was in flight: an unanswered function call leaves the conversation
+    // stuck. Only the continuation is dropped, so the floor stays his.
     this.send({
       type: 'conversation.item.create',
       item: {
@@ -378,7 +463,9 @@ export class GrokLive {
         output: String(dossierText || TOOL_FALLBACK),
       },
     });
-    this.requestResponse();
+
+    if (pending.cancelled) this.updateMic();
+    else this.requestResponse();
   }
 
   /* -------------------------------------------------------- playback */
@@ -442,7 +529,7 @@ export class GrokLive {
         (!context || context.currentTime >= this.playbackEnd)) ||
       performance.now() > this.drainDeadline;
 
-    if (drained && !this.toolPending) {
+    if (drained && !this.toolHolding()) {
       this.setSpeaking(false);
       return;
     }
@@ -468,6 +555,12 @@ export class GrokLive {
     const response = this.active;
     this.stopPlayback();
     clearTimeout(this.drainTimer);
+    clearTimeout(this.requestTimer);
+    this.requested = false;
+
+    // A tool call still in flight would otherwise hold the mic and then
+    // start Rubi talking again the moment it lands.
+    for (const pending of this.pendingTools) pending.cancelled = true;
 
     if (response) {
       if (!response.entry.finished) this.send({ type: 'response.cancel' });
@@ -478,7 +571,7 @@ export class GrokLive {
         response.committed = true;
         response.caption = '';
         this.h.onAssistantCaption('');
-        if (text) this.h.onAssistantFinal(text, { stopped: true });
+        if (text) this.h.onAssistantFinal(text, { stopped: true, seq: response.seq });
       } else {
         // Her caption finished before the audio did: the last assistant
         // turn on record was still cut off.
@@ -497,17 +590,23 @@ export class GrokLive {
 
   /*
    * Before Finish closes the socket: stop Rubi, ignore any new response,
-   * and give the owner's last words up to FINISH_TRANSCRIPT_WAIT_MS to be
-   * transcribed. The mic stays as it was meanwhile, so the server's VAD
-   * hears the pause that ends the owner's turn.
+   * and get the owner's last words transcribed. Frames sent since the last
+   * final are committed explicitly rather than left to the server's voice
+   * detection, which may never hear the end of the sentence because the
+   * mic stops with the tap. The wait is bounded; a refusal to commit an
+   * empty buffer is an expected error and is not surfaced.
    */
   async drain(ms = FINISH_TRANSCRIPT_WAIT_MS) {
     this.stopPlayback();
     clearTimeout(this.drainTimer);
+    clearTimeout(this.requestTimer);
     this.finishing = true;
 
+    const pendingWords = () => this.userTurnOpen || this.audioSinceFinal;
+    if (pendingWords()) this.send({ type: 'input_audio_buffer.commit' });
+
     const deadline = performance.now() + ms;
-    while (this.userTurnOpen && this.ready && performance.now() < deadline) {
+    while (pendingWords() && this.ready && performance.now() < deadline) {
       await wait(DRAIN_POLL_MS);
     }
   }
@@ -516,6 +615,7 @@ export class GrokLive {
     this.closing = true;
     this.ready = false;
     clearTimeout(this.drainTimer);
+    clearTimeout(this.requestTimer);
     this.stopPlayback();
     this.capture.hold();
     try { this.ws?.close(); } catch {}

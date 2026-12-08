@@ -150,10 +150,50 @@ as $$
           ), '[]'::jsonb) as arcs
         from moments m
         where length(m.body) < 220
-        order by m.updated_at asc
+        -- Shortest first: the thinnest stub is the one worth a session
+        -- (plan 4.1 rule 3). updated_at only breaks ties.
+        order by length(m.body) asc, m.updated_at asc
         limit 8
       ) t
-    ), '[]'::jsonb)
+    ), '[]'::jsonb),
+    -- Recent momentum (plan 4.1 rule 5): the era and arc the LAST
+    -- COMMITTED session actually produced moments in. Derived from the
+    -- moment links, not from sessions.focus_*, so an open-ended session
+    -- that ranged over a chapter still yields a "Continue:" card.
+    'recent_momentum', coalesce((
+      with last_session as (
+        select s.id
+        from sessions s
+        where s.status = 'committed'
+        order by s.ended_at desc nulls last, s.created_at desc
+        limit 1
+      ),
+      session_moments as (
+        select m.id
+        from moments m
+        join last_session ls on m.source_session_id = ls.id
+      )
+      select jsonb_build_object(
+        'session_id', (select id from last_session),
+        'era_id', (
+          select me.era_id
+          from moment_eras me
+          join session_moments sm on sm.id = me.moment_id
+          group by me.era_id
+          order by count(*) desc, me.era_id
+          limit 1
+        ),
+        'arc_id', (
+          select ma.arc_id
+          from moment_arcs ma
+          join session_moments sm on sm.id = ma.moment_id
+          group by ma.arc_id
+          order by count(*) desc, ma.arc_id
+          limit 1
+        )
+      )
+      from last_session
+    ), '{}'::jsonb)
   );
 $$;
 
@@ -443,8 +483,8 @@ declare
   clean_anchors jsonb;
   ref          text;
   mapped       text;
-  first_names  text[];
-  last_names   text[];
+  moment_people text[];
+  moment_places text[];
 begin
   select * into session_row from sessions where id = p_session_id for update;
   if not found then
@@ -497,12 +537,12 @@ begin
       coalesce(p_extraction->'moments', '[]'::jsonb))
   loop
     select coalesce(array_agg(distinct trim(value)), '{}')
-      into first_names
+      into moment_people
     from jsonb_array_elements_text(coalesce(moment->'people', '[]'::jsonb))
     where length(trim(value)) > 0;
 
     select coalesce(array_agg(distinct trim(value)), '{}')
-      into last_names
+      into moment_places
     from jsonb_array_elements_text(coalesce(moment->'places', '[]'::jsonb))
     where length(trim(value)) > 0;
 
@@ -518,8 +558,8 @@ begin
            then (moment->>'year_start')::int end,
       case when (moment->>'year_end') ~ '^\d{4}$'
            then (moment->>'year_end')::int end,
-      first_names,
-      last_names,
+      moment_people,
+      moment_places,
       coalesce((
         select array_agg(distinct trim(value))
         from jsonb_array_elements_text(coalesce(moment->'tags', '[]'::jsonb))
@@ -581,16 +621,22 @@ begin
     end loop;
   end loop;
 
-  -- Baseline the eras this session completed.
+  -- Baseline the eras this session completed. A ref may name an approved
+  -- era proposal (temp_id), which era_map has just resolved to a real id,
+  -- so ticking a proposed era in Proofing baselines the era it creates.
   for ref in
     select distinct trim(value)
     from jsonb_array_elements_text(
       coalesce(p_extraction->'baseline_era_refs', '[]'::jsonb))
   loop
-    if is_uuid(ref) then
+    mapped := ref;
+    if era_map ? ref then
+      mapped := era_map->>ref;
+    end if;
+    if is_uuid(mapped) then
       update eras
       set baseline_status = 'baselined', updated_at = now()
-      where id = ref::uuid;
+      where id = mapped::uuid;
     end if;
   end loop;
 

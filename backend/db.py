@@ -98,6 +98,7 @@ class Database:
         prefer: str | None = None,
         single: bool = False,
         timeout: float | None = None,
+        idempotent: bool = False,
     ) -> Any:
         headers: dict[str, str] = {}
         if single:
@@ -119,7 +120,12 @@ class Database:
             else httpx.USE_CLIENT_DEFAULT
         )
 
-        attempts = 2 if method == "GET" else 1
+        # A stale keep-alive socket drops before the request is sent, so
+        # retrying is safe for anything that does not change state. Read-only
+        # RPCs (get_bootstrap_payload, search_moments_hybrid) are POSTs to
+        # PostgREST but are idempotent, and they are exactly the calls that
+        # must not fail a bootstrap or a mid-call dossier lookup.
+        attempts = 2 if (method == "GET" or idempotent) else 1
 
         for attempt in range(attempts):
             try:
@@ -133,7 +139,7 @@ class Database:
                 )
                 break
             except httpx.RemoteProtocolError as error:
-                # Stale keep-alive socket drop: idempotent GETs retry once.
+                # Stale keep-alive socket drop: idempotent calls retry once.
                 # A bare `raise` here would escape the sibling handler below
                 # as an unhandled 500, so surface it as a handled 502.
                 if attempt + 1 >= attempts:
@@ -266,13 +272,18 @@ class Database:
         args: dict | None = None,
         *,
         timeout: float | None = None,
+        idempotent: bool = False,
     ) -> Any:
+        """Call a Postgres function. Pass idempotent=True only for a
+        function that changes nothing, so a dropped socket can be retried
+        once (never for save_session or commit_extraction)."""
         return await self.request(
             "POST",
             f"rpc/{name}",
             body=args or {},
             prefer="return=representation",
             timeout=timeout,
+            idempotent=idempotent,
         )
 
 

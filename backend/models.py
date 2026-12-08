@@ -72,6 +72,9 @@ class ReconnectLiveRequest(InputModel):
     topic_directive: str = ""
     era_id: UUID | None = None
     arc_id: UUID | None = None
+    # The same soft target the session started with, so a reconnect
+    # rebuilds the same dossier instead of a blank one.
+    moment_id: UUID | None = None
     recalled_moment_ids: list[UUID] = Field(default_factory=list)
     recent_turns: list[TranscriptTurn] = Field(
         default_factory=list,
@@ -83,6 +86,10 @@ class DossierRequest(InputModel):
     topic: str
     era_id: UUID | None = None
     arc_id: UUID | None = None
+    # Rubi only ever sees era/arc TITLES (the LIFE SPINE block), so the
+    # tool sends titles and the backend resolves them to ids.
+    era_title: str | None = None
+    arc_title: str | None = None
 
     @field_validator("topic")
     @classmethod
@@ -131,8 +138,11 @@ class SessionPatch(InputModel):
 # ================================================== moments
 
 class Anchor(InputModel):
-    # session_id is stamped server-side during sanitisation; the model
-    # tolerates it so strict structured-output providers can emit it.
+    # The STORED anchor. session_id is stamped server-side during
+    # sanitisation and round-trips through the Proofing Studio, so it is
+    # accepted here but is never part of the extractor's schema (see
+    # DraftAnchor): the model cannot know the session id, and a guessed
+    # value must never fail a whole session's extraction.
     session_id: UUID | None = None
     turn: int = Field(ge=0)
     quote: str
@@ -165,6 +175,7 @@ class ExtractedMoment(InputModel):
     title: str
     body: str
     is_turning_point: bool = False
+    # Everything below is required-nullable on purpose: see DraftMoment.
     date_text: str | None
     year_start: int | None
     year_end: int | None
@@ -202,6 +213,93 @@ class Extraction(InputModel):
             )
 
         return self
+
+
+# ===================================== extractor-facing draft schema
+#
+# What the offline extractor is asked for, and nothing else. The gateway
+# is called with strict: True, which requires EVERY property to be
+# required and additionalProperties false — a property with a default
+# (is_turning_point) or an optional one (Anchor.session_id) breaks that
+# contract, so the draft models below carry no defaults and no session_id.
+#
+# Unlike the API input models these TOLERATE unknown keys: an LLM that
+# invents one extra field must not cost a whole 10-minute session its
+# extraction. The draft is converted to the stored Extraction once
+# validated.
+
+class DraftModel(BaseModel):
+    # The SCHEMA says additionalProperties: false, which strict mode
+    # requires; the PARSER ignores extras, so a stray invented key is
+    # dropped instead of failing the extraction.
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra={"additionalProperties": False},
+    )
+
+
+class DraftAnchor(DraftModel):
+    turn: int = Field(ge=0)
+    quote: str
+
+    @field_validator("quote")
+    @classmethod
+    def quote_must_not_be_blank(cls, value: str) -> str:
+        validate_required_text(value, "quote")
+        return value
+
+
+class DraftEraProposal(DraftModel):
+    temp_id: str
+    title: str
+    start_year: int | None
+    end_year: int | None
+    description: str | None
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        validate_required_text(self.temp_id, "temp_id")
+        validate_required_text(self.title, "title")
+        validate_year_order(self.start_year, self.end_year)
+        return self
+
+
+class DraftMoment(DraftModel):
+    title: str
+    body: str
+    is_turning_point: bool
+    date_text: str | None
+    year_start: int | None
+    year_end: int | None
+    era_refs: list[str]
+    arc_refs: list[str]
+    people: list[str]
+    places: list[str]
+    tags: list[str]
+    anchors: list[DraftAnchor]
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        validate_required_text(self.title, "title")
+        validate_required_text(self.body, "body")
+        validate_year_order(self.year_start, self.year_end)
+        return self
+
+
+class DraftExtraction(DraftModel):
+    summary: str
+    era_proposals: list[DraftEraProposal]
+    moments: list[DraftMoment]
+    baseline_era_refs: list[str]
+
+    def as_extraction(self) -> "Extraction":
+        """The stored shape, which carries anchors' session_id."""
+        return Extraction.model_validate(self.model_dump())
+
+
+def extraction_json_schema() -> dict:
+    """The schema handed to the extraction gateway with strict: True."""
+    return DraftExtraction.model_json_schema()
 
 
 class MomentPatch(InputModel):

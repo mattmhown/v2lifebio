@@ -4086,3 +4086,78 @@ fieldset.field {
     border-color: var(--border-brass);
   }
 }
+
+/* Provenance: broken anchors and draft warnings (H3, M14) -------------- */
+
+.anchor-quote.broken {
+  background: rgba(223, 122, 115, 0.08);
+  border-left-color: var(--crimson);
+}
+
+.anchor-verify.broken {
+  color: var(--crimson);
+}
+
+.anchor-remove {
+  align-self: flex-start;
+}
+
+.draft-entry-anchors.broken {
+  color: var(--crimson);
+}
+
+.draft-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(223, 122, 115, 0.08);
+  border: 1px solid rgba(223, 122, 115, 0.3);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--crimson);
+}
+
+.draft-warning .cue-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+
+.status-banner.crimson {
+  background: rgba(223, 122, 115, 0.1);
+  border: 1px solid rgba(223, 122, 115, 0.35);
+  color: var(--crimson);
+}
+
+.status-banner.crimson strong {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.status-banner.crimson ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.status-banner.crimson li + li {
+  margin-top: 4px;
+}
+
+.status-banner.crimson p {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+}
+
+.safety-left.failed {
+  color: var(--crimson);
+}
+
+.safety-left.failed .safety-dot {
+  animation: none;
+  background: var(--crimson);
+  box-shadow: 0 0 6px rgba(223, 122, 115, 0.55);
+}

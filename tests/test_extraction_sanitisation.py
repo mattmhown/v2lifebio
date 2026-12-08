@@ -103,11 +103,17 @@ def test_anchor_verification_keeps_only_verbatim_user_quotes():
         "id": SESSION_ID,
         "transcript": make_transcript(6),
     }
-    extraction = sanitise_extraction(
+    extraction, report = sanitise_extraction(
         build_extraction(), session, ERAS, ARCS
     )
 
     first, second = extraction.moments
+
+    # Every dropped anchor is reported, never silently lost.
+    assert report.produced == 4
+    assert report.kept == 2
+    assert report.dropped_count == 2
+    assert all(entry["reason"] for entry in report.dropped)
 
     assert len(first.anchors) == 1
     assert str(first.anchors[0].session_id) == SESSION_ID
@@ -131,13 +137,14 @@ def test_whitespace_normalised_case_insensitive_match():
         Anchor(turn=0, quote="moved out of chirnside park")
     ]
 
-    cleaned = sanitise_extraction(extraction, session, ERAS, ARCS)
+    cleaned, report = sanitise_extraction(extraction, session, ERAS, ARCS)
     assert len(cleaned.moments[0].anchors) == 1
+    assert report.dropped_count == 0
 
 
 def test_dead_era_and_arc_refs_filtered_against_live_taxonomy():
     session = {"id": SESSION_ID, "transcript": make_transcript(6)}
-    extraction = sanitise_extraction(
+    extraction, _ = sanitise_extraction(
         build_extraction(), session, ERAS, ARCS
     )
 
@@ -161,9 +168,14 @@ def test_proposal_temp_ids_count_as_valid_refs():
     ]
     extraction.moments[0].era_refs = ["temp-era-1"]
 
+    extraction.baseline_era_refs = ["temp-era-1"]
+
     session = {"id": SESSION_ID, "transcript": make_transcript(6)}
-    cleaned = sanitise_extraction(extraction, session, ERAS, ARCS)
+    cleaned, _ = sanitise_extraction(extraction, session, ERAS, ARCS)
     assert cleaned.moments[0].era_refs == ["temp-era-1"]
+    # M6: ticking a PROPOSED era as sketched must survive sanitisation;
+    # commit_extraction maps the temp_id to the era it creates.
+    assert cleaned.baseline_era_refs == ["temp-era-1"]
 
 
 def test_finish_request_clamps_inverted_timestamps():

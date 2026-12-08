@@ -10,15 +10,35 @@ check. Exit code 0 means every check passed with no console errors.
 node tests/e2e/run.js
 ```
 
-It needs Node 18+ and Playwright with Chromium installed (for example
-`npm i -g playwright && npx playwright install chromium`). Screenshots of each
-screen are written to `tests/e2e/shots/`, which is git-ignored.
+`driver.js` is a second, browserless pass over `grok-live.js` alone, with a
+fake socket and a fake microphone. It pins the rules the UI cannot reach:
+the mic is never held while Rubi is silent, Interrupt during a tool call
+still answers the call but asks for no reply, Finish commits the input
+buffer, and a turn keeps the place it was spoken in.
+
+```
+node tests/e2e/driver.js
+```
+
+It needs Node 18+ and Playwright with Chromium. `run.js` imports
+`playwright`, so install it where Node can resolve it from the repository
+root and fetch the browser:
+
+```
+npm install playwright && npx playwright install chromium
+```
+
+If Playwright is already installed globally, point Node at it with
+`NODE_PATH="$(npm root -g)"` instead. Screenshots of each screen are
+written to `tests/e2e/shots/`, which is git-ignored.
 
 ## What it covers
 
 - Home, Search, Atlas (Era × Arc matrix), the Smart Topic Lobby for Live
   and Record, Proofing, the recovery banner, and the private-archive splash.
-- Live: socket URL and subprotocol, the `session.update` shape, the
+- Live: socket URL and subprotocol, the `session.update` shape including
+  the glossary key terms, a non-fatal service error reaching the status
+  line, a late user transcript keeping its spoken place, the
   half-duplex mic rule (including Resume after an audio interruption),
   cumulative partials, deduplicated finals, deadlock-free tool continuation,
   Interrupt with late events dropped, drop → Reconnect & Continue, a timer
@@ -30,6 +50,9 @@ screen are written to `tests/e2e/shots/`, which is git-ignored.
 - Recovery: `session_meta` holds only the plan's fields, and turns are
   appended and cleared after save. When IndexedDB is unavailable, the owner
   sees one warning.
+- Proofing: every draft anchor re-checked against the transcript, a broken
+  quote shown in crimson and removable, the warning before saving a moment
+  with no quote or no arc.
 - Request bodies sent to the mocked API (`prepare-live`, `reconnect-live`,
   `finish`, `commit`, moment `PATCH`).
 

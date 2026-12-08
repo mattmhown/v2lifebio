@@ -383,6 +383,7 @@
             :capture="capture"
             :time-label="timeRemaining"
             :barge-in="bargeIn"
+            :recovery-ok="!recoveryFailed"
             @interrupt="interruptRubi"
             @finish="finishCapture"
             @reconnect="reconnectLive"
@@ -418,6 +419,7 @@
             mode="record"
             :capture="capture"
             :time-label="timeRemaining"
+            :recovery-ok="!recoveryFailed"
             @finish="finishCapture"
             @resume-audio="resumeAudio"
           ></capture-console>
@@ -677,12 +679,7 @@
                 <div class="atlas-era-actions">
                   <button
                     class="btn btn-titanium btn-small"
-                    @click="startFocusedCapture('live', {
-                      era_id: era.id,
-                      topic_directive: era.baseline_status === 'baselined'
-                        ? ''
-                        : 'Sketch ' + era.title,
-                    })"
+                    @click="startFocusedCapture('live', { era_id: era.id })"
                   >
                     {{ era.baseline_status === 'baselined'
                       ? 'Add detail'
@@ -1031,10 +1028,13 @@
                       {{ item.year_start || '?' }}–{{ item.year_end || '?' }}
                     </span>
                     <span
-                      v-if="item.anchors.length"
                       class="draft-entry-anchors"
+                      :class="{ broken: !item.anchors.length || brokenAnchorCount(item) }"
                     >
-                      {{ item.anchors.length }} verified
+                      {{ item.anchors.length
+                        ? (item.anchors.length - brokenAnchorCount(item)) + '/' +
+                          item.anchors.length + ' verbatim'
+                        : 'no source quote' }}
                     </span>
                     <span
                       class="draft-entry-chevron"
@@ -1102,6 +1102,13 @@
 
                     <fieldset class="field full">
                       <legend>Arcs</legend>
+
+                      <p v-if="!item.arc_refs.length" class="draft-warning">
+                        <span class="cue-icon" v-html="icon('alert')"></span>
+                        Every moment needs at least one storyline. Without
+                        one it will not surface in an arc again.
+                      </p>
+
                       <div class="check-grid">
                         <label
                           v-for="arc in orderedArcs"
@@ -1164,17 +1171,40 @@
 
                     <div v-if="item.anchors.length" class="anchor-list">
                       <blockquote
-                        v-for="anchor in item.anchors"
-                        :key="anchor.turn + anchor.quote"
+                        v-for="(check, anchorIndex) in anchorChecks(item)"
+                        :key="anchorIndex"
                         class="anchor-quote"
+                        :class="{ broken: !check.ok }"
                       >
-                        <span class="anchor-verify">
-                          <span class="cue-icon" v-html="icon('shieldCheck')"></span>
-                          Verified · Turn {{ anchor.turn }}
+                        <span
+                          class="anchor-verify"
+                          :class="{ broken: !check.ok }"
+                        >
+                          <span
+                            class="cue-icon"
+                            v-html="icon(check.ok ? 'shieldCheck' : 'alert')"
+                          ></span>
+                          {{ check.label }}
                         </span>
-                        <em>“{{ anchor.quote }}”</em>
+
+                        <em>“{{ check.anchor.quote }}”</em>
+
+                        <button
+                          v-if="!check.ok"
+                          type="button"
+                          class="btn btn-ghost btn-small danger-text anchor-remove"
+                          @click="removeDraftAnchor(item, anchorIndex)"
+                        >
+                          Remove quote
+                        </button>
                       </blockquote>
                     </div>
+
+                    <p v-else class="draft-warning">
+                      <span class="cue-icon" v-html="icon('alert')"></span>
+                      No source quote: nothing ties this moment back to his
+                      own words.
+                    </p>
                   </div>
                 </article>
               </section>
@@ -1205,6 +1235,22 @@
               </section>
 
               <div
+                v-if="
+                  draftWarnings.length &&
+                  session.status !== 'committed' &&
+                  session.status !== 'discarded'
+                "
+                class="status-banner crimson"
+              >
+                <strong>Before you save</strong>
+                <ul>
+                  <li v-for="(warning, index) in draftWarnings" :key="index">
+                    {{ warning }}
+                  </li>
+                </ul>
+              </div>
+
+              <div
                 v-if="session.status !== 'committed' && session.status !== 'discarded'"
                 class="summary-commit-bar"
               >
@@ -1227,6 +1273,24 @@
               >
                 Saved to Life Bio. You can keep editing moments from
                 Life Story or Search.
+              </div>
+
+              <div v-if="droppedAnchors.length" class="status-banner crimson">
+                <strong>
+                  {{ droppedAnchors.length }}
+                  {{ droppedAnchors.length === 1 ? 'quote was' : 'quotes were' }}
+                  not stored
+                </strong>
+                <ul>
+                  <li v-for="(dropped, index) in droppedAnchors" :key="index">
+                    “{{ dropped.quote }}” — turn {{ dropped.turn }},
+                    {{ dropped.reason }}
+                  </li>
+                </ul>
+                <p>
+                  Their moments were still saved. Add the quote again from
+                  the transcript if it matters.
+                </p>
               </div>
             </div>
           </template>
@@ -1481,7 +1545,7 @@
               >
                 <span class="anchor-verify">
                   <span class="cue-icon" v-html="icon('shieldCheck')"></span>
-                  Verified · Turn {{ anchor.turn }}
+                  Verified at save · Turn {{ anchor.turn }}
                 </span>
                 <em>“{{ anchor.quote }}”</em>
               </blockquote>

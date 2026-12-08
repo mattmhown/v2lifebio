@@ -100,6 +100,7 @@ async function handleApi(route) {
     return respond(route, 200, {
       session_id: uuid(), token: 'xai-ephemeral', model: 'grok-voice-3.0', voice: 'Eve',
       instructions: 'You are Rubi.', tools: [{ type: 'function', name: 'load_topic_context' }],
+      keyterms: ['Mooroolbark', 'Chirnside Park'], topic: 'Friendships during Ages 36-45',
       recalled_moment_ids: [moments[0].id], open_ended: Boolean(body.open_ended), max_session_seconds: 600,
     });
   }
@@ -107,7 +108,9 @@ async function handleApi(route) {
   if (pathname === '/v1/sessions/reconnect-live') {
     return respond(route, 200, {
       token: 'xai-ephemeral-2', model: 'grok-voice-3.0', voice: 'Eve',
-      instructions: 'You are Rubi (reconnected).', tools: [], recalled_moment_ids: [moments[1].id],
+      instructions: 'You are Rubi (reconnected).', tools: [],
+      keyterms: ['Mooroolbark', 'Chirnside Park'], topic: 'footy',
+      recalled_moment_ids: [moments[1].id],
     });
   }
 
@@ -174,7 +177,10 @@ async function handleApi(route) {
             { title: 'The creek behind the house', body: 'We used to walk to the creek.', is_turning_point: true,
               date_text: null, year_start: 1996, year_end: null, era_refs: [E(2)], arc_refs: [A(1)],
               people: ['Dad'], places: ['Coldstream'], tags: ['creek'],
-              anchors: [{ session_id: row.id, turn: 1, quote: 'the creek' }] },
+              anchors: [
+                { session_id: row.id, turn: 1, quote: 'Dave and Shane' },
+                { session_id: row.id, turn: 1, quote: 'the creek' },
+              ] },
           ],
           baseline_era_refs: [E(2)],
         };
@@ -242,8 +248,9 @@ const FAKE_WS = `
   FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3;
   window.WebSocket = FakeWS;
   window.__pcm = (ms) => btoa(String.fromCharCode(...new Uint8Array(24 * ms * 2)));
-  // Vue's production build keeps the root vnode on its container.
-  window.__vm = () => document.querySelector('#app')._vnode.component.proxy;
+  // app.js publishes its mounted root as window.__lifebio; no Vue
+  // internals are read here.
+  window.__vm = () => window.__lifebio;
 })();
 `;
 
@@ -305,7 +312,8 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     if (msg.type() === 'error') errors.push(msg.text());
   });
   page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
-  page.on('dialog', (dialog) => dialog.accept());
+  const dialogs = [];
+  page.on('dialog', (dialog) => { dialogs.push(dialog.message()); dialog.accept(); });
 
   const toasts = () => page.$$eval('.toast', (els) => els.map((el) => el.textContent.trim()));
 
@@ -343,7 +351,7 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   check('era focus sheet queries by era_id', focusCall === 1);
   await page.click('.modal .entry-card >> nth=0');
   await page.waitForSelector('.modal-large .entry-view-body');
-  check('moment detail shows anchors', (await page.textContent('.modal-large')).includes('Verified · Turn 2'));
+  check('moment detail dates the verification', (await page.textContent('.modal-large')).includes('Verified at save · Turn 2'));
   check('moment detail has no invented YEARS row', !(await page.textContent('.modal-large .entry-detail-grid')).includes('YEARS'));
   await fitsViewport(page, '02-moment');
   await page.screenshot({ path: `${SHOTS}/02-moment.png` });
@@ -397,9 +405,10 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   // Matrix cell -> Live lobby preselected
   await page.click(`.era-arc-matrix tbody tr:nth-child(3) .matrix-cell >> nth=1`);
   await page.waitForSelector('.focus-picker');
-  check('matrix cell opens Live lobby with targets',
-    (await page.inputValue('.topic-config input')).includes('Friendships during Ages 10–15') &&
-    (await page.textContent('.target-toggle-copy span')).includes('Ages 10–15'));
+  const cellTargets = await page.textContent('.target-toggle-copy span');
+  check('matrix cell sends targets only, no hand-written topic',
+    (await page.inputValue('.topic-config input')) === '' &&
+    cellTargets.includes('Ages 10–15') && cellTargets.includes('Friendships'), cellTargets);
   await fitsViewport(page, '05-lobby-targeted');
   await page.screenshot({ path: `${SHOTS}/05-lobby-targeted.png`, fullPage: true });
 
@@ -421,9 +430,11 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   const ws1 = await page.evaluate(() => ({ url: window.__ws[0].url, protocols: window.__ws[0].protocols, first: window.__ws[0].sent[0] }));
   check('grok socket url + subprotocol', ws1.url.startsWith('wss://api.x.ai/v1/realtime?model=grok-voice-3.0') &&
     ws1.protocols[0] === 'xai-client-secret.xai-ephemeral');
-  check('session.update shape (no keyterms)', ws1.first.type === 'session.update' && ws1.first.session.turn_detection.type === 'server_vad' &&
+  check('session.update carries the glossary keyterms', ws1.first.type === 'session.update' && ws1.first.session.turn_detection.type === 'server_vad' &&
     ws1.first.session.audio.input.format.rate === 24000 && ws1.first.session.voice === 'Eve' &&
-    JSON.stringify(ws1.first.session.audio.input.transcription) === '{}');
+    JSON.stringify(ws1.first.session.audio.input.transcription) ===
+      '{"keyterms":["Mooroolbark","Chirnside Park"]}',
+    JSON.stringify(ws1.first.session.audio.input.transcription));
   await wait(300);
   check('mic held while the greeting is requested', (await page.evaluate(() => window.__ws[0].audioAppends || 0)) === 0);
 
@@ -452,10 +463,13 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   const appendsAfter = await page.evaluate(() => window.__ws[0].audioAppends || 0);
   check('mic reopens after playback drains', appendsAfter > 0, `appends after: ${appendsAfter}`);
 
-  // A non-fatal Grok error is logged, not toasted
+  // A non-fatal Grok error reaches the status line, not a toast
   await page.evaluate(() => window.__ws[0].serverSend({ type: 'error', error: { message: 'Transient upstream hiccup' } }));
   await wait(100);
   check('non-fatal Grok error is not toasted', !(await toasts()).some((t) => t.includes('Transient upstream hiccup')));
+  check('non-fatal Grok error is shown on the console',
+    (await page.textContent('.capture-state')).includes('Transient upstream hiccup'),
+    await page.textContent('.capture-state'));
 
   // Owner speaks (cumulative partials then completed)
   await page.evaluate(() => {
@@ -580,6 +594,26 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   await wait(1300);
   check('timer runs again after Resume audio', (await page.textContent('.capture-timer')) !== resumedAt);
 
+  // The owner starts a sentence, Rubi answers the previous one, and only
+  // then does his transcript arrive. His words must keep the place they
+  // were spoken in, not the place they landed in (ADR-08).
+  await page.evaluate(() => {
+    const ws = window.__ws[1];
+    ws.serverSend({ type: 'input_audio_buffer.speech_started' });
+    ws.serverSend({ type: 'conversation.item.input_audio_transcription.updated', item_id: 'u3', transcript: 'Dad drove us in' });
+    ws.serverSend({ type: 'response.created', response: { id: 'r13' } });
+    ws.serverSend({ type: 'response.output_audio_transcript.done', response_id: 'r13', transcript: 'The old Holden?' });
+    ws.serverSend({ type: 'response.done', response: { id: 'r13' } });
+    ws.serverSend({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u3', transcript: 'Dad drove us in the old Holden.' });
+  });
+  await wait(200);
+  const spoken = await page.evaluate(() => [...document.querySelectorAll('.caption-turn:not(.caption-partial)')]
+    .map((el) => el.textContent.replace(/\s+/g, ' ').trim()).slice(-2));
+  check('a late user transcript keeps its spoken place',
+    spoken[0].includes('Dad drove us in the old Holden.') && spoken[1].includes('The old Holden?'),
+    JSON.stringify(spoken));
+  await page.waitForFunction(() => !document.querySelector('.btn-interrupt'), null, { timeout: 4000 });
+
   // Owner mid-sentence taps Finish: the drain waits for their final words,
   // and a late Rubi response during the drain is ignored.
   await page.evaluate(() => {
@@ -600,15 +634,45 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   const finish = log.find((e) => e.path === '/v1/sessions/finish');
   const finishTexts = finish.body.transcript.map((t) => t.text);
   check('finish waits for the last words, in spoken order', finish.body.mode === 'live' && finish.body.focus_era_id === E(5) && finish.body.focus_arc_id === A(2) &&
-    finishTexts.length === 5 && finishTexts[3] === 'Tell me about the footy.' && finishTexts[4] === 'And we went to the footy every Saturday.' &&
-    !finishTexts.includes('LATE RUBI REPLY') && finish.body.transcript[2].stopped_early === true && !('seq' in finish.body.transcript[0]) &&
+    finishTexts.length === 7 && finishTexts[3] === 'Tell me about the footy.' &&
+    finishTexts[4] === 'Dad drove us in the old Holden.' && finishTexts[5] === 'The old Holden?' &&
+    finishTexts[6] === 'And we went to the footy every Saturday.' &&
+    !finishTexts.includes('LATE RUBI REPLY') && finish.body.transcript[2].stopped_early === true &&
+    !('seq' in finish.body.transcript[0]) && !('at' in finish.body.transcript[0]) &&
     finish.body.recalled_moment_ids.length >= 2, JSON.stringify(finishTexts.map((t) => t.slice(0, 16))));
+  check('finish commits the input buffer so the last words are endpointed',
+    await page.evaluate(() => window.__ws[1].sent.some((m) => m.type === 'input_audio_buffer.commit')));
   check('session topic is the targets, not the card copy', finish.body.topic_directive === '');
   check('process triggered automatically', log.some((e) => e.path.endsWith('/process')));
   await page.waitForSelector('.summary-editor', { timeout: 10000 });
   check('proofing shows moment with turning point', (await page.$$('.summary-editor .draft-turning')).length === 1 &&
     await page.$eval('.summary-editor .draft-entry-body .toggle-row input', (el) => el.checked));
   check('arcs check-grid present', (await page.$$('.summary-editor fieldset legend')).length >= 2);
+
+  // One quote he really said, one the extractor invented.
+  check('broken anchor is shown, verified anchor is not',
+    (await page.$$('.summary-editor .anchor-quote')).length === 2 &&
+    (await page.$$('.summary-editor .anchor-quote.broken')).length === 1 &&
+    (await page.textContent('.summary-editor .anchor-quote.broken')).includes('Not word-for-word in turn 1') &&
+    (await page.textContent('.summary-editor .draft-entry-anchors')).includes('1/2 verbatim'));
+  check('the owner is warned before saving a broken quote',
+    (await page.textContent('.status-banner.crimson')).includes('no longer word-for-word'));
+  check('a broken anchor can be removed', await page.isVisible('.anchor-quote.broken .anchor-remove'));
+
+  // M14: unticking the only arc warns that the moment loses its storyline.
+  await page.click('.summary-editor fieldset:has(legend:text-is("Arcs")) .check-pill.checked');
+  await wait(80);
+  check('a moment with no arc is warned about',
+    (await page.textContent('.summary-editor .draft-warning')).includes('at least one storyline') &&
+    (await page.textContent('.status-banner.crimson')).includes('No storyline arc'));
+  await page.click('.summary-editor fieldset:has(legend:text-is("Arcs")) .check-pill >> nth=0');
+  await wait(80);
+
+  await page.click('.anchor-quote.broken .anchor-remove');
+  await wait(80);
+  check('removing the broken quote clears the warning',
+    (await page.$$('.summary-editor .anchor-quote')).length === 1 &&
+    !(await page.$('.status-banner.crimson')));
   await fitsViewport(page, '09-proofing');
   await page.screenshot({ path: `${SHOTS}/09-proofing.png`, fullPage: true });
   await page.click('.summary-tabs .segment-key:has-text("Raw transcript")');

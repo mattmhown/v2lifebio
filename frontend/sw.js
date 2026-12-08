@@ -1,4 +1,4 @@
-const CACHE_NAME = 'life-bio-2026-12-08b-v2-river';
+const CACHE_NAME = 'life-bio-2026-12-08c-v2-river';
 const BUILD_ID = '2026-12-08b-v2-river';
 
 // Every ES module is part of the shell: one missing module breaks the next
