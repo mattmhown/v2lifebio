@@ -91,6 +91,15 @@ class DossierRequest(InputModel):
         return value
 
 
+class PrepareRecordRequest(InputModel):
+    # Record mode never builds a dossier; the target is echoed back so the
+    # client can carry it to /finish as the session's soft focus.
+    topic_directive: str = ""
+    era_id: UUID | None = None
+    arc_id: UUID | None = None
+    moment_id: UUID | None = None
+
+
 class FinishRequest(InputModel):
     session_id: UUID
     mode: Mode
@@ -112,6 +121,11 @@ class FinishRequest(InputModel):
         if self.ended_at < self.started_at:
             self.ended_at = self.started_at
         return self
+
+
+class SessionPatch(InputModel):
+    summary: str | None = None
+    transcript: list[TranscriptTurn] | None = None
 
 
 # ================================================== moments
@@ -214,6 +228,35 @@ class MomentPatch(InputModel):
 
 
 # ================================================== eras & arcs
+
+class EraCreate(InputModel):
+    title: str
+    start_year: int | None = None
+    end_year: int | None = None
+    description: str | None = None
+    baseline_status: BaselineStatus = "pending"
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        validate_required_text(self.title, "title")
+        validate_year_order(self.start_year, self.end_year)
+        return self
+
+
+class EraPatch(InputModel):
+    title: str | None = None
+    start_year: int | None = None
+    end_year: int | None = None
+    description: str | None = None
+    baseline_status: BaselineStatus | None = None
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        if self.title is not None:
+            validate_required_text(self.title, "title")
+        validate_year_order(self.start_year, self.end_year)
+        return self
+
 
 class BaselineRequest(InputModel):
     status: BaselineStatus

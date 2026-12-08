@@ -35,11 +35,15 @@ from .models import (
     ArcPatch,
     BaselineRequest,
     DossierRequest,
+    EraCreate,
+    EraPatch,
     Extraction,
     FinishRequest,
     MomentPatch,
     PrepareLiveRequest,
+    PrepareRecordRequest,
     ReconnectLiveRequest,
+    SessionPatch,
 )
 from .prompts import (
     LOAD_TOPIC_CONTEXT_TOOL,
@@ -316,6 +320,8 @@ async def health():
 async def bootstrap():
     payload = await bootstrap_payload()
     payload["owner_name"] = settings.owner_name
+    payload["narrative_pov"] = settings.narrative_pov
+    payload["max_session_seconds"] = settings.max_session_seconds
     return encoded(payload)
 
 
@@ -460,7 +466,10 @@ async def _dossier_for_tool(payload: DossierRequest):
 # ================================================== record sessions
 
 @app.post("/v1/sessions/prepare-record")
-async def prepare_record():
+async def prepare_record(payload: PrepareRecordRequest | None = None):
+    # The body (topic_directive / era_id / arc_id / moment_id) is accepted
+    # per plan 5.3 but Record mode builds no dossier; the client sends the
+    # same soft focus again at /finish.
     token = await aai.mint_token("streaming")
 
     return encoded({
@@ -561,6 +570,49 @@ async def sessions_index(limit: int = 30, offset: int = 0):
 @app.get("/v1/sessions/{session_id}")
 async def session_detail(session_id: UUID):
     return encoded(await get_session(session_id))
+
+
+@app.patch("/v1/sessions/{session_id}")
+async def edit_session(session_id: UUID, payload: SessionPatch):
+    """Manual summary or transcript spelling corrections. Never reruns
+    the LLM. The transcript is locked once extraction has verified quotes
+    against it (extracted or committed), so anchors stay verbatim."""
+    changes = payload.model_dump(exclude_unset=True)
+
+    if not changes:
+        raise HTTPException(400, "No changes supplied")
+
+    if "transcript" in changes:
+        current = await get_session(session_id)
+        if current["status"] in ("extracted", "committed"):
+            raise HTTPException(
+                409,
+                "The transcript cannot be edited after extraction: "
+                "its anchors are verified against the current text.",
+            )
+
+    if changes.get("transcript") is not None:
+        turns = []
+        for turn in changes["transcript"]:
+            text = turn["text"].strip()
+            if not text:
+                continue
+            item = {"i": len(turns), "speaker": turn["speaker"], "text": text}
+            if turn.get("stopped_early"):
+                item["stopped_early"] = True
+            turns.append(item)
+        changes["transcript"] = turns
+
+    rows = await db.db().update(
+        "sessions",
+        changes,
+        params={"id": eq(session_id)},
+    )
+
+    if not rows:
+        raise HTTPException(404, "Session not found")
+
+    return encoded(rows[0])
 
 
 # ================================================== extraction
@@ -922,6 +974,51 @@ async def delete_moment(moment_id: UUID):
 
 # ================================================== eras
 
+@app.get("/v1/eras")
+async def eras_index():
+    return encoded(await list_eras())
+
+
+@app.post("/v1/eras")
+async def create_era(payload: EraCreate):
+    rows = await db.db().insert(
+        "eras",
+        payload.model_dump(mode="json", exclude_none=True),
+    )
+    return encoded(rows[0] if rows else None)
+
+
+@app.patch("/v1/eras/{era_id}")
+async def update_era(era_id: UUID, payload: EraPatch):
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(400, "No changes supplied")
+    if "description" in changes and changes["description"] is None:
+        changes["description"] = ""
+
+    rows = await db.db().update(
+        "eras",
+        changes,
+        params={"id": eq(era_id)},
+    )
+    if not rows:
+        raise HTTPException(404, "Era not found")
+    return encoded(rows[0])
+
+
+@app.delete("/v1/eras/{era_id}")
+async def delete_era(era_id: UUID):
+    # moment_eras rows go with the era (ON DELETE CASCADE); moments and
+    # sessions are retained (sessions.focus_era_id is a soft reference).
+    rows = await db.db().delete(
+        "eras",
+        params={"id": eq(era_id)},
+    )
+    if not rows:
+        raise HTTPException(404, "Era not found")
+    return {"deleted": True}
+
+
 @app.post("/v1/eras/{era_id}/baseline")
 async def set_era_baseline(era_id: UUID, payload: BaselineRequest):
     rows = await db.db().update(
@@ -935,6 +1032,11 @@ async def set_era_baseline(era_id: UUID, payload: BaselineRequest):
 
 
 # ================================================== arcs
+
+@app.get("/v1/arcs")
+async def arcs_index():
+    return encoded(await list_arcs())
+
 
 @app.post("/v1/arcs")
 async def create_arc(payload: ArcCreate):
@@ -962,13 +1064,14 @@ async def update_arc(arc_id: UUID, payload: ArcPatch):
 
 
 @app.delete("/v1/arcs/{arc_id}")
-async def delete_arc(arc_id: UUID):
-    # Core arcs are permanent; moment_arcs rows go with the arc through
-    # the ON DELETE CASCADE foreign key, in the same statement.
-    rows = await db.db().delete(
-        "arcs",
-        params={"id": eq(arc_id), "kind": "eq.storyline"},
-    )
+async def delete_arc(arc_id: UUID, force: bool = False):
+    # Core arcs are guarded against accidental deletion unless explicitly
+    # forced (plan 5.3); moment_arcs rows go with the arc through the
+    # ON DELETE CASCADE foreign key, in the same statement.
+    params = {"id": eq(arc_id)}
+    if not force:
+        params["kind"] = "eq.storyline"
+    rows = await db.db().delete("arcs", params=params)
     if not rows:
         arc = await db.db().fetchrow(
             "arcs",
@@ -976,5 +1079,8 @@ async def delete_arc(arc_id: UUID):
         )
         if arc is None:
             raise HTTPException(404, "Arc not found")
-        raise HTTPException(400, "Core arcs cannot be deleted")
+        raise HTTPException(
+            400,
+            "Core arcs cannot be deleted; pass force=true to override",
+        )
     return {"deleted": True}
