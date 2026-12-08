@@ -3793,7 +3793,6 @@ fieldset.field {
   display: flex;
   align-items: center;
   gap: 12px;
-  width: 100%;
   padding: 14px;
   text-align: left;
   border-radius: 18px;
@@ -3826,7 +3825,6 @@ fieldset.field {
   font-size: 0.96875rem;
   font-weight: 600;
   line-height: 1.35;
-  color: var(--text-primary);
 }
 
 .suggestion-copy span {
@@ -3836,7 +3834,6 @@ fieldset.field {
 }
 
 .suggestion-cue {
-  flex: none;
   color: var(--brass);
 }
 
@@ -3854,7 +3851,6 @@ fieldset.field {
   display: flex;
   align-items: center;
   gap: 12px;
-  width: 100%;
   min-height: 52px;
   padding: 10px 14px;
   text-align: left;
@@ -3874,7 +3870,6 @@ fieldset.field {
 .target-toggle-copy strong {
   font-size: 0.9375rem;
   font-weight: 600;
-  color: var(--text-primary);
 }
 
 .target-toggle-copy span {
@@ -3919,11 +3914,6 @@ fieldset.field {
   color: var(--text-tertiary);
 }
 
-.capture-controls .btn-hero .cue-icon {
-  width: 18px;
-  height: 18px;
-}
-
 /* Session Proofing heading: v2 titles are the session's topic sentence. */
 
 .summary-heading {
@@ -3957,7 +3947,6 @@ fieldset.field {
 
 .matrix-scroll {
   overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
 }
 
@@ -3968,7 +3957,6 @@ fieldset.field {
 .era-arc-matrix {
   width: 100%;
   table-layout: fixed;
-  border-collapse: separate;
   border-spacing: 4px;
   padding: 0 10px;
 }
@@ -3979,7 +3967,6 @@ fieldset.field {
 
 .era-arc-matrix th {
   font-weight: 500;
-  text-align: center;
   vertical-align: bottom;
 }
 
@@ -4002,11 +3989,6 @@ fieldset.field {
   height: 18px;
   margin: 0 auto 3px;
   color: var(--brass);
-}
-
-.matrix-arc-icon svg {
-  width: 100%;
-  height: 100%;
 }
 
 .matrix-arc-label {
@@ -4036,7 +4018,6 @@ fieldset.field {
   display: block;
   overflow: hidden;
   font-size: 0.78125rem;
-  color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -4053,7 +4034,6 @@ fieldset.field {
   align-items: center;
   justify-content: center;
   width: 100%;
-  min-width: 0;
   height: 36px;
   border-radius: 10px;
   font-family: var(--font-mono);
@@ -4101,10 +4081,7 @@ fieldset.field {
 
 @media (min-width: 769px) {
   .suggestion-card:hover,
-  .target-toggle:hover {
-    border-color: var(--border-brass);
-  }
-
+  .target-toggle:hover,
   .matrix-cell:hover {
     border-color: var(--border-brass);
   }

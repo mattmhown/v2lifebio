@@ -388,7 +388,6 @@
             @reconnect="reconnectLive"
             @toggle-barge-in="toggleBargeIn"
             @resume-audio="resumeAudio"
-            @dismiss="resetFailedCapture"
           ></capture-console>
         </section>
 
@@ -408,7 +407,7 @@
             mode="record"
             :eras="eras"
             :arcs="orderedArcs"
-            :suggestions="[]"
+            :suggestions="suggestions"
             :initial-focus="setupFocus"
             :max-seconds="maxSessionSeconds"
             @start="startCapture('record', $event)"
@@ -421,7 +420,6 @@
             :time-label="timeRemaining"
             @finish="finishCapture"
             @resume-audio="resumeAudio"
-            @dismiss="resetFailedCapture"
           ></capture-console>
         </section>
 
@@ -475,7 +473,7 @@
               :aria-pressed="search.turning_point_only ? 'true' : 'false'"
               @click="search.turning_point_only = !search.turning_point_only; searchMoments(true)"
             >
-              Turning points
+              Turning Points only
             </button>
 
             <button
@@ -1237,6 +1235,7 @@
             v-if="
               !summaryDraft &&
               !summaryProcessing &&
+              !summaryError &&
               summaryTab !== 'transcript'
             "
             class="empty-state card-25d"
@@ -1302,12 +1301,12 @@
 
             <p v-if="!transcriptLocked" class="form-help">
               Correct transcription errors here. Saving does not rerun
-              extraction or change moments already committed.
+              extraction; quotes in a pending extraction are checked again
+              against the corrected text when you save to the archive.
             </p>
             <p v-else class="form-help">
-              {{ session.status === 'committed'
-                ? 'This transcript is the verified source for committed moments, so it is read-only.'
-                : 'The transcript is read-only while an extraction awaits review. Discard the extraction to correct it.' }}
+              This transcript is the verified source for committed moments,
+              so it is read-only.
             </p>
 
             <div
@@ -1390,7 +1389,7 @@
               <span class="cue-icon" v-html="icon('edit')"></span>
             </button>
             <button
-              v-if="currentArc"
+              v-if="currentArc && currentArc.kind === 'storyline'"
               class="icon-button"
               aria-label="Edit arc"
               @click="openArcEditor(currentArc)"
@@ -1458,12 +1457,6 @@
               <div v-if="moment.date_text">
                 <span>DATE</span>
                 <strong>{{ moment.date_text }}</strong>
-              </div>
-              <div v-if="moment.year_start || moment.year_end">
-                <span>YEARS</span>
-                <strong>
-                  {{ moment.year_start || '?' }}{{ moment.year_end && moment.year_end !== moment.year_start ? '–' + moment.year_end : '' }}
-                </strong>
               </div>
               <div v-if="(moment.people || []).length">
                 <span>PEOPLE</span>

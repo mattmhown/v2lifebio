@@ -106,6 +106,7 @@ frontend/
     api-config.example.php
 data/legacy/                 archived v1 CSV exports (read-only inputs)
 tests/                       pytest: dossier ceiling, anchors, extraction
+  e2e/                       Playwright run of the frontend on a mocked API
 ```
 
 ---
@@ -240,6 +241,7 @@ Deleted from v1 and gone from v2: every `CARTESIA_*` variable, the
 python3 -m pytest -q                  # from the repo root
 python3 -c "import backend.main"      # 19 /v1 routes + /health
 node --check frontend/js/*.js frontend/sw.js frontend/pcm-worklet.js
+node tests/e2e/run.js                 # frontend on a mocked API (see tests/e2e/README.md)
 ```
 
 ---
@@ -260,7 +262,7 @@ this tree. Confirm none of the following exist before go-live:
       permissions 600
 - [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
       without `token=` returns `403 ACCESS_DENIED`
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-v2-2026-12-08-r6`) and
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-08b-v2-river`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key

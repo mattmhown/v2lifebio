@@ -1,5 +1,5 @@
-const CACHE_NAME = 'life-bio-2026-12-08-v2-river';
-const BUILD_ID = '2026-12-08-v2-river';
+const CACHE_NAME = 'life-bio-2026-12-08b-v2-river';
+const BUILD_ID = '2026-12-08b-v2-river';
 
 // Every ES module is part of the shell: one missing module breaks the next
 // offline launch, so this list changes whenever js/ gains or renames a file.
@@ -65,15 +65,9 @@ self.addEventListener('fetch', (event) => {
 
   if (request.method !== 'GET') return;
 
-  // Private archive data and all voice traffic (AssemblyAI streaming, xAI
-  // realtime) bypass Cache Storage.
-  if (
-    url.pathname.endsWith('/api.php') ||
-    url.hostname.endsWith('assemblyai.com') ||
-    url.hostname.endsWith('x.ai')
-  ) {
-    return;
-  }
+  // Private archive data bypasses Cache Storage. Voice traffic is
+  // WebSocket-only and never reaches a service worker.
+  if (url.pathname.endsWith('/api.php')) return;
 
   if (url.origin !== self.location.origin) {
     event.respondWith(

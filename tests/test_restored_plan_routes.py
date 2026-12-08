@@ -108,10 +108,28 @@ def test_transcript_corrections_reindex_and_drop_blank_turns(client):
     ]
 
 
-def test_transcript_locked_after_extraction(client):
+def test_transcript_editable_while_extraction_awaits_review(client):
+    sent = []
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": SESSION_ID, "status": "extracted"})
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=[{"id": SESSION_ID}])
+
+    use_transport(handler)
+    response = client.patch(
+        f"/v1/sessions/{SESSION_ID}", headers=HEADERS,
+        json={"transcript": [{"speaker": "user", "text": "hi"}]},
+    )
+    assert response.status_code == 200, response.text
+    assert sent[0]["transcript"] == [{"i": 0, "speaker": "user", "text": "hi"}]
+
+
+def test_committed_transcript_is_read_only(client):
     def handler(request):
         assert request.method == "GET"
-        return httpx.Response(200, json={"id": SESSION_ID, "status": "extracted"})
+        return httpx.Response(200, json={"id": SESSION_ID, "status": "committed"})
 
     use_transport(handler)
     response = client.patch(

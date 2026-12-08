@@ -574,9 +574,10 @@ async def session_detail(session_id: UUID):
 
 @app.patch("/v1/sessions/{session_id}")
 async def edit_session(session_id: UUID, payload: SessionPatch):
-    """Manual summary or transcript spelling corrections. Never reruns
-    the LLM. The transcript is locked once extraction has verified quotes
-    against it (extracted or committed), so anchors stay verbatim."""
+    """Manual summary or transcript spelling corrections (plan 5.3).
+    Never reruns the LLM. A pending extraction's anchors are re-verified
+    against the corrected text at commit (sanitise_extraction); only a
+    committed transcript, the source of stored anchors, is read-only."""
     changes = payload.model_dump(exclude_unset=True)
 
     if not changes:
@@ -584,11 +585,11 @@ async def edit_session(session_id: UUID, payload: SessionPatch):
 
     if "transcript" in changes:
         current = await get_session(session_id)
-        if current["status"] in ("extracted", "committed"):
+        if current["status"] == "committed":
             raise HTTPException(
                 409,
-                "The transcript cannot be edited after extraction: "
-                "its anchors are verified against the current text.",
+                "A committed transcript is read-only: its moments' "
+                "anchors quote it verbatim.",
             )
 
     if changes.get("transcript") is not None:

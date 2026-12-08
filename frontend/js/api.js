@@ -72,8 +72,6 @@ const DB_NAME = 'life-bio';
 const DB_VERSION = 2;
 const META = 'session_meta';
 const TURNS = 'session_turns';
-const LEGACY = 'recovery';
-const LEGACY_KEY = 'active-session';
 
 function requestResult(request) {
   return new Promise((resolve, reject) => {
@@ -100,8 +98,8 @@ export const recoveryStore = {
     if (this.promise) return this.promise;
 
     this.promise = new Promise((resolve, reject) => {
-      // Same database name as v1, one version up: v1's "recovery" store
-      // is kept so an unsaved v1 transcript on the phone is still offered.
+      // Same database name as v1, one version up, so the upgrade adds the
+      // v2 stores on a phone that already ran v1.
       const request = indexedDB.open(DB_NAME, DB_VERSION);
 
       request.onupgradeneeded = () => {
@@ -136,7 +134,7 @@ export const recoveryStore = {
     return txDone(tx);
   },
 
-  /** Only for recalled_moment_ids, the timer checkpoint or a last partial. */
+  /** Only for recalled_moment_ids or the remaining-time checkpoint. */
   async updateMeta(sessionId, patch) {
     const database = await this.open();
     const tx = database.transaction(META, 'readwrite');
@@ -184,7 +182,7 @@ export const recoveryStore = {
       requestResult(tx.objectStore(TURNS).getAll()),
     ]);
 
-    if (!metas.length) return this.loadLegacy();
+    if (!metas.length) return null;
 
     metas.sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)));
     const meta = metas[0];
@@ -194,48 +192,8 @@ export const recoveryStore = {
     return { meta, turns };
   },
 
-  /** An unsaved v1 snapshot, mapped to the v2 shape (read-only). */
-  async loadLegacy() {
+  async clear(sessionId) {
     const database = await this.open();
-    if (!database.objectStoreNames.contains(LEGACY)) return null;
-
-    const tx = database.transaction(LEGACY, 'readonly');
-    const snapshot = await requestResult(tx.objectStore(LEGACY).get(LEGACY_KEY));
-    if (!snapshot?.data?.session_id) return null;
-
-    return {
-      legacy: true,
-      meta: {
-        session_id: snapshot.data.session_id,
-        mode: snapshot.mode === 'record' ? 'record' : 'live',
-        title: snapshot.title || 'Recovered session',
-        topic_directive: snapshot.title || '',
-        focus_era_id: null,
-        focus_arc_id: null,
-        focus_moment_id: null,
-        started_at: snapshot.started_at,
-        remaining: snapshot.remaining || 0,
-        recalled_moment_ids: [],
-        partial: snapshot.partial || '',
-      },
-      turns: (snapshot.transcript || []).map((turn, seq) => ({
-        seq,
-        speaker: turn.speaker === 'user' ? 'user' : 'assistant',
-        text: turn.text || '',
-        stopped_early: Boolean(turn.stopped_early),
-      })),
-    };
-  },
-
-  async clear(sessionId, legacy = false) {
-    const database = await this.open();
-
-    if (legacy && database.objectStoreNames.contains(LEGACY)) {
-      const legacyTx = database.transaction(LEGACY, 'readwrite');
-      legacyTx.objectStore(LEGACY).delete(LEGACY_KEY);
-      await txDone(legacyTx);
-    }
-
     const tx = database.transaction([META, TURNS], 'readwrite');
     tx.objectStore(META).delete(sessionId);
     tx.objectStore(TURNS).delete(

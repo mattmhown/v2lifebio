@@ -17,7 +17,7 @@ import {
 import { GrokLive } from './grok-live.js';
 import { AaiRecorder } from './aai-record.js';
 
-const BUILD_ID = '2026-12-08-v2-river';
+const BUILD_ID = '2026-12-08b-v2-river';
 const SUMMARY_POLL_LIMIT = 360000;
 const DEFAULT_SESSION_SECONDS = 600;
 const RECONNECT_TURNS = 8;
@@ -30,6 +30,7 @@ let serviceWorkerReloading = false;
 // and worklet ports must never be wrapped in proxies.
 let engine = null;
 let recoveryQueue = Promise.resolve();
+let recoveryWarned = false;
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -340,8 +341,10 @@ const FocusPicker = {
     },
 
     startSuggestion(card) {
+      // The card's title is display copy ("Sketch …", "Flesh out: …"); the
+      // backend derives the search topic from the card's own targets.
       this.$emit('start', {
-        topic_directive: card.title,
+        topic_directive: '',
         era_id: card.era_id || null,
         arc_id: card.arc_id || null,
         moment_id: card.moment_id || null,
@@ -594,7 +597,6 @@ const CaptureConsole = {
     'resume-audio',
     'reconnect',
     'toggle-barge-in',
-    'dismiss',
   ],
 
   data() {
@@ -874,15 +876,6 @@ const CaptureConsole = {
             </button>
           </div>
         </template>
-
-        <button
-          v-else-if="capture.phase === 'error'"
-          type="button"
-          class="btn btn-titanium btn-hero"
-          @click="$emit('dismiss')"
-        >
-          Dismiss failed setup
-        </button>
       </footer>
     </section>
   `,
@@ -1110,11 +1103,10 @@ const app = Vue.createApp({
       return this.coreArcs.filter((arc) => arc.moment_count > 0).length;
     },
 
+    // The Life Map is the era spine (plan Tier 1: Life Spine), seeded
+    // with the archive; it is in place as soon as eras exist.
     lifeMapStatus() {
-      if (!this.eras.length) return 'current';
-      return this.eras.every((era) => era.start_year !== null && era.start_year !== undefined)
-        ? 'covered'
-        : 'current';
+      return this.eras.length ? 'covered' : 'current';
     },
 
     eraSweepStatus() {
@@ -1173,10 +1165,7 @@ const app = Vue.createApp({
     },
 
     transcriptLocked() {
-      return Boolean(
-        this.session &&
-        ['extracted', 'committed'].includes(this.session.status),
-      );
+      return this.session?.status === 'committed';
     },
 
     showInstallCard() {
@@ -1491,17 +1480,18 @@ const app = Vue.createApp({
       this.setupFocus = { ...focus };
     },
 
+    /** Plan 4.2 Path A: tapping a suggestion card launches the session. */
     startSuggestion(card) {
-      if (!card) {
-        this.setView('live');
-        return;
-      }
+      this.setView('live');
+      if (!card || this.view !== 'live') return;
 
-      this.startFocusedCapture('live', {
-        topic_directive: card.title,
+      this.startCapture('live', {
+        topic_directive: '',
         era_id: card.era_id || null,
         arc_id: card.arc_id || null,
         moment_id: card.moment_id || null,
+        open_ended: false,
+        title: card.title,
       });
     },
 
@@ -1837,6 +1827,7 @@ const app = Vue.createApp({
         transcript: [],
         nextSeq: 0,
         partial: '',
+        partial_order: null,
         assistantPartial: '',
         topic_directive: focus.topic_directive || '',
         focus_era_id: focus.era_id || null,
@@ -1912,7 +1903,7 @@ const app = Vue.createApp({
         capture.last_topic = capture.open_ended
           ? null
           : {
-            topic: capture.topic_directive || capture.title,
+            topic: capture.topic_directive,
             era_id: capture.focus_era_id,
             arc_id: capture.focus_arc_id,
           };
@@ -2002,9 +1993,6 @@ const app = Vue.createApp({
           onSpeaking: (speaking) => this.handleRubiSpeaking(speaking),
           onToolCall: (args) => this.loadTopicContext(args),
           onDrop: (reason) => this.handleLiveDrop(reason),
-          onError: (detail) => {
-            if (this.capture && !this.capture.finishing) this.toast(detail, 'error');
-          },
         },
       });
     },
@@ -2012,20 +2000,23 @@ const app = Vue.createApp({
     createRecorder(stt) {
       return new AaiRecorder({
         stt,
-        onPartial: (text) => {
-          if (this.capture) this.capture.partial = text;
+        onPartial: (text, order) => {
+          if (!this.capture) return;
+          this.capture.partial = text;
+          this.capture.partial_order = text ? order : null;
         },
-        onFinal: (text, { order, replaces }) => {
+        onFinal: (text, { order }) => {
           if (!this.capture) return;
           this.capture.partial = '';
+          this.capture.partial_order = null;
 
-          if (replaces) {
-            const turn = this.capture.transcript.find((item) => item.order === order);
-            if (turn) {
-              turn.text = text;
-              this.persistTurn(turn);
-              return;
-            }
+          // A formatted copy, or the final of a partial already saved when
+          // the page was hidden, replaces the turn with the same order.
+          const turn = this.capture.transcript.find((item) => item.order === order);
+          if (turn) {
+            turn.text = text;
+            this.persistTurn(turn);
+            return;
           }
 
           this.appendTurn('user', text, { order });
@@ -2058,7 +2049,9 @@ const app = Vue.createApp({
       const capture = this.capture;
       if (!capture) return '';
 
-      const topic = String(args.topic || capture.topic_directive || capture.title || '').trim();
+      const topic = String(
+        args.topic || capture.topic_directive || this.sessionTitle(capture),
+      ).trim();
       const eraId = isUuid(args.era_id) ? args.era_id : null;
       const arcId = isUuid(args.arc_id) ? args.arc_id : null;
 
@@ -2069,7 +2062,7 @@ const app = Vue.createApp({
       try {
         result = await api('/v1/archive/dossier', {
           method: 'POST',
-          body: { topic: topic || 'life story', era_id: eraId, arc_id: arcId },
+          body: { topic, era_id: eraId, arc_id: arcId },
         });
       } finally {
         if (this.capture === capture && capture.statusKind === 'thinking' &&
@@ -2080,7 +2073,7 @@ const app = Vue.createApp({
       }
 
       if (this.capture === capture) {
-        capture.last_topic = { topic: topic || 'life story', era_id: eraId, arc_id: arcId };
+        capture.last_topic = { topic, era_id: eraId, arc_id: arcId };
         const ids = new Set(capture.recalled_moment_ids);
         for (const id of result.recalled_moment_ids || []) ids.add(id);
         capture.recalled_moment_ids = [...ids];
@@ -2088,7 +2081,6 @@ const app = Vue.createApp({
         if (capture.data) {
           this.queueRecovery(() => recoveryStore.updateMeta(capture.data.session_id, {
             recalled_moment_ids: capture.recalled_moment_ids,
-            last_topic: capture.last_topic,
           }));
         }
       }
@@ -2190,6 +2182,9 @@ const app = Vue.createApp({
       const capture = this.capture;
       if (!capture || capture.finishing || capture.phase !== 'active') return;
 
+      // No session time is spent while the owner cannot be heard.
+      this.stopCountdown();
+      engine?.audio?.hold();
       capture.audio_resume_required = true;
       capture.statusKind = 'idle';
       capture.status = kind === 'microphone'
@@ -2211,14 +2206,17 @@ const app = Vue.createApp({
         capture.audio_resume_required = false;
 
         if (capture.mode === 'live') {
-          if (!current.live?.speaking) current.audio.open();
-          capture.statusKind = current.live?.speaking ? 'speaking' : 'listening';
-          capture.status = current.live?.speaking ? 'Rubi is speaking…' : this.listeningStatus();
+          current.live?.updateMic();
+          const speaking = Boolean(current.live?.speaking);
+          capture.statusKind = speaking ? 'speaking' : 'listening';
+          capture.status = speaking ? 'Rubi is speaking…' : this.listeningStatus();
         } else {
           current.audio.open();
           capture.statusKind = 'listening';
           capture.status = this.listeningStatus();
         }
+
+        if (capture.phase === 'active' && !capture.finishing) this.startCountdown();
       } catch (error) {
         capture.statusKind = 'error';
         capture.status = error.message;
@@ -2322,10 +2320,7 @@ const app = Vue.createApp({
       }
 
       if (engine.audio && (!engine.audio.running || !engine.audio.tracksLive)) {
-        engine.audio.hold();
-        capture.audio_resume_required = true;
-        capture.statusKind = 'idle';
-        capture.status = 'Audio is paused. Tap Resume audio to continue.';
+        this.handleAudioInterrupted('audio');
       }
     },
 
@@ -2384,9 +2379,11 @@ const app = Vue.createApp({
       capture.assistantPartial = '';
 
       if (capture.partial.trim()) {
-        this.appendTurn('user', capture.partial);
+        const order = capture.partial_order;
+        this.appendTurn('user', capture.partial, order === null ? {} : { order });
       }
       capture.partial = '';
+      capture.partial_order = null;
     },
 
     hasMeaningfulTranscript(capture) {
@@ -2409,8 +2406,6 @@ const app = Vue.createApp({
         started_at: capture.started_at,
         remaining: capture.remaining,
         recalled_moment_ids: capture.recalled_moment_ids,
-        last_topic: capture.last_topic,
-        partial: capture.partial,
       };
     },
 
@@ -2420,17 +2415,28 @@ const app = Vue.createApp({
 
       this.queueRecovery(() => recoveryStore.updateMeta(capture.data.session_id, {
         remaining: capture.remaining,
-        partial: capture.partial,
         recalled_moment_ids: capture.recalled_moment_ids,
       }));
     },
 
-    /** IndexedDB writes run in order and never interrupt the session. */
+    /*
+     * IndexedDB writes run in order and never interrupt the session. The
+     * first failure is reported once, so the owner knows the local copy
+     * is not there to fall back on.
+     */
     queueRecovery(work) {
       recoveryQueue = recoveryQueue
         .catch(() => {})
         .then(work)
-        .catch(() => {});
+        .catch((error) => {
+          console.warn('Local recovery write failed:', error);
+          if (recoveryWarned) return;
+          recoveryWarned = true;
+          this.toast(
+            'Local recovery is unavailable on this device — finish to save.',
+            'error',
+          );
+        });
       return recoveryQueue;
     },
 
@@ -2442,16 +2448,16 @@ const app = Vue.createApp({
           return;
         }
 
-        const hasWords =
-          recovered.turns.some((turn) => turn.speaker === 'user' && turn.text.trim()) ||
-          String(recovered.meta.partial || '').trim();
+        const hasWords = recovered.turns.some(
+          (turn) => turn.speaker === 'user' && turn.text.trim(),
+        );
 
         if (hasWords) {
           this.recovery = recovered;
           return;
         }
 
-        await recoveryStore.clear(recovered.meta.session_id, recovered.legacy);
+        await recoveryStore.clear(recovered.meta.session_id);
         this.recovery = null;
       } catch {
         this.recovery = null;
@@ -2461,7 +2467,7 @@ const app = Vue.createApp({
     async saveRecoveredSession() {
       if (!this.recovery || this.recoverySaving) return;
 
-      const { meta, turns, legacy } = this.recovery;
+      const { meta, turns } = this.recovery;
       this.recoverySaving = true;
 
       const transcript = turns.map((turn) => ({
@@ -2469,9 +2475,6 @@ const app = Vue.createApp({
         text: turn.text,
         stopped_early: Boolean(turn.stopped_early),
       }));
-      if (String(meta.partial || '').trim()) {
-        transcript.push({ speaker: 'user', text: meta.partial.trim(), stopped_early: false });
-      }
 
       try {
         const saved = await this.saveRawSession({
@@ -2486,7 +2489,7 @@ const app = Vue.createApp({
           recalled_moment_ids: meta.recalled_moment_ids || [],
         });
 
-        await this.handleSessionSaved(saved, { sessionId: meta.session_id, legacy });
+        await this.handleSessionSaved(saved, { sessionId: meta.session_id });
       } catch (error) {
         this.toast(
           `${error.message}. The local recovery copy has been retained; you can retry.`,
@@ -2502,7 +2505,7 @@ const app = Vue.createApp({
       if (!window.confirm('Discard the locally recovered transcript?')) return;
 
       try {
-        await recoveryStore.clear(this.recovery.meta.session_id, this.recovery.legacy);
+        await recoveryStore.clear(this.recovery.meta.session_id);
         this.recovery = null;
       } catch (error) {
         this.toast(error.message, 'error');
@@ -2550,7 +2553,7 @@ const app = Vue.createApp({
         }
 
         if (current?.live) {
-          current.audio.hold();
+          await current.live.drain();
           current.live.close();
         }
 
@@ -2624,11 +2627,11 @@ const app = Vue.createApp({
       });
     },
 
-    async handleSessionSaved(saved, { sessionId, legacy = false }) {
+    async handleSessionSaved(saved, { sessionId }) {
       this.capture = null;
 
       try {
-        await this.queueRecovery(() => recoveryStore.clear(sessionId, legacy));
+        await this.queueRecovery(() => recoveryStore.clear(sessionId));
         this.recovery = null;
       } catch {
         await this.loadRecovery();

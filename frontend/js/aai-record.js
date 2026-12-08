@@ -10,7 +10,8 @@
  * A finished turn is committed on end_of_turn whether or not it is
  * formatted: v2's stream URL does not ask for formatting, so waiting for a
  * formatted copy (as v1 did) would drop every word. If a formatted copy of
- * the same turn arrives later, it replaces the text.
+ * the same turn arrives later, it replaces the text. Partials and finals
+ * both carry the turn's order, so the app can match them.
  */
 
 const SETUP_TIMEOUT_MS = 20000;
@@ -139,7 +140,7 @@ export class AaiRecorder {
 
       if (!message.end_of_turn) {
         this.partial = text;
-        this.onPartial(text);
+        this.onPartial(text, order);
         return;
       }
 
@@ -154,7 +155,7 @@ export class AaiRecorder {
       this.onPartial('');
       this.turns.set(order, { formatted });
 
-      if (text) this.onFinal(text, { order, replaces: Boolean(seen) });
+      if (text) this.onFinal(text, { order });
       return;
     }
 
