@@ -14,6 +14,53 @@
 
 const API_ENDPOINT = './api.php';
 
+/* ------------------------------------------------------- access token
+ * The app is opened once as https://SITE/?token=ACCESS_TOKEN. The token
+ * is kept in localStorage and sent to api.php in the X-Life-Bio-Access
+ * header on every call; api.php refuses anything that does not match.
+ * It is removed from the address bar so it does not linger in history,
+ * screenshots, or a shared link. An installed iOS Home Screen app has
+ * storage separate from Safari, so the lock screen also accepts it typed.
+ */
+const ACCESS_STORAGE_KEY = 'life-bio-access-token';
+export const ACCESS_DENIED_EVENT = 'life-bio:access-denied';
+
+export function getAccessToken() {
+  try {
+    return localStorage.getItem(ACCESS_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAccessToken(token) {
+  const value = String(token || '').trim();
+
+  try {
+    if (value) {
+      localStorage.setItem(ACCESS_STORAGE_KEY, value);
+    } else {
+      localStorage.removeItem(ACCESS_STORAGE_KEY);
+    }
+  } catch {}
+}
+
+function captureAccessTokenFromUrl() {
+  const url = new URL(window.location.href);
+  const token = url.searchParams.get('token');
+
+  if (token === null) return;
+
+  setAccessToken(token);
+  url.searchParams.delete('token');
+
+  try {
+    window.history.replaceState(window.history.state, '', url.toString());
+  } catch {}
+}
+
+captureAccessTokenFromUrl();
+
 export const clone = (value) => JSON.parse(JSON.stringify(value));
 
 export async function api(path, options = {}) {
@@ -24,9 +71,10 @@ export async function api(path, options = {}) {
       method,
       cache: 'no-store',
       signal: options.signal,
-      headers: options.body
-        ? { 'Content-Type': 'application/json' }
-        : undefined,
+      headers: {
+        'X-Life-Bio-Access': getAccessToken(),
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      },
       body: options.body
         ? JSON.stringify(options.body)
         : undefined,
@@ -43,6 +91,17 @@ export async function api(path, options = {}) {
   }
 
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      data && typeof data === 'object' && data.code === 'ACCESS_DENIED'
+    ) {
+      window.dispatchEvent(new CustomEvent(ACCESS_DENIED_EVENT));
+
+      const denied = new Error('Access token required.');
+      denied.accessDenied = true;
+      throw denied;
+    }
+
     const detail = data &&
       typeof data === 'object' &&
       'detail' in data

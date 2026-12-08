@@ -1,4 +1,4 @@
-const CACHE_NAME = 'life-bio-v2-2026-12-08-r2';
+const CACHE_NAME = 'life-bio-v2-2026-12-08-r3';
 const BUILD_ID = 'life-bio-v2-2026-12-07-r1';
 
 // Every ES module of the v2 app is critical: missing one module would
