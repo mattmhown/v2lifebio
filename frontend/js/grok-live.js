@@ -107,6 +107,11 @@ export class GrokLive {
     this.userCapture = null;
 
     this.activeResponseDone = null;
+    // Interrupt fence: audio and transcript events of a cancelled
+    // response that were already in flight must not play or commit.
+    this.activeResponseId = null;
+    this.cancelledResponseId = null;
+    this.discardingResponse = false;
     this.resolveActiveResponseDone = null;
 
     this.activeAssistant = null;
@@ -134,11 +139,10 @@ export class GrokLive {
         new Int16Array(buffer),
         (frame) => this.sendAudioFrame(frame),
       ),
-      onTrackEnded: () => {
-        this.onStatus(
-          'The microphone was interrupted. Reconnect audio to continue.',
-        );
-      },
+      // A dead mic track (call, Siri, route change) never recovers on
+      // its own: treat it as a drop so the reconnect banner appears and
+      // the timer freezes, instead of a silent, still-running session.
+      onTrackEnded: () => this.handleClose(),
     });
 
     await this.openSocket();
@@ -298,6 +302,8 @@ export class GrokLive {
         break;
 
       case 'response.created':
+        this.activeResponseId = message.response?.id || null;
+        this.discardingResponse = false;
         this.interrupted = false;
         this.activeResponseDone = new Promise((resolve) => {
           this.resolveActiveResponseDone = resolve;
@@ -311,10 +317,12 @@ export class GrokLive {
         break;
 
       case 'response.output_audio.delta':
+        if (this.isCancelledOutput(message)) break;
         this.playPcm(message.delta);
         break;
 
       case 'response.output_audio_transcript.delta':
+        if (this.isCancelledOutput(message)) break;
         if (!this.activeAssistant) {
           this.activeAssistant = {
             itemId: message.item_id || null,
@@ -329,6 +337,8 @@ export class GrokLive {
         break;
 
       case 'response.output_audio_transcript.done':
+        // The interrupted turn was already committed as stopped_early.
+        if (this.isCancelledOutput(message)) break;
         this.commitAssistantTurn(
           String(message.transcript || this.activeAssistant?.text || ''),
         );
@@ -356,6 +366,13 @@ export class GrokLive {
       default:
         break;
     }
+  }
+
+  isCancelledOutput(message) {
+    if (message.response_id) {
+      return message.response_id === this.cancelledResponseId;
+    }
+    return this.discardingResponse;
   }
 
   errorText(message) {
@@ -444,6 +461,11 @@ export class GrokLive {
     const asUuid = (value) => (UUID_PATTERN.test(String(value || ''))
       ? String(value)
       : null);
+    const target = {
+      topic,
+      era_id: asUuid(args.era_id),
+      arc_id: asUuid(args.arc_id),
+    };
     this.pendingToolCalls += 1;
 
     // Rule 1: the dossier fetch and the CURRENT response completion are
@@ -463,11 +485,7 @@ export class GrokLive {
 
       return api('/v1/archive/dossier', {
         method: 'POST',
-        body: {
-          topic,
-          era_id: asUuid(args.era_id),
-          arc_id: asUuid(args.arc_id),
-        },
+        body: target,
       });
     })();
 
@@ -489,7 +507,9 @@ export class GrokLive {
       this.onError(error.message);
     }
 
-    this.onToolLoaded(dossier);
+    // The target goes back with the dossier so a reconnect can rebuild
+    // the context for the topic actually being discussed.
+    this.onToolLoaded(dossier, topic ? target : null);
 
     this.sendJson({
       type: 'conversation.item.create',
@@ -598,6 +618,8 @@ export class GrokLive {
     // Flag BEFORE committing so the truncated turn is recorded as
     // stopped_early (Trap 3) instead of a complete assistant turn.
     this.interrupted = true;
+    this.cancelledResponseId = this.activeResponseId;
+    this.discardingResponse = true;
 
     if (this.activeAssistant && this.activeAssistant.text.trim()) {
       this.commitAssistantTurn(this.activeAssistant.text);

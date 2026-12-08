@@ -23,6 +23,8 @@ GATEWAY_URL = (
     "https://llm-gateway.assemblyai.com/v1/chat/completions"
 )
 
+SESSION_CAP_HEADROOM_SECONDS = 120
+
 TOKEN_PRODUCTS = {
     "streaming",
     "speech_to_speech",
@@ -137,8 +139,11 @@ class AssemblyAI:
             json={
                 "product": product,
                 "expires_in_seconds": expires_in_seconds,
+                # Headroom over the client's countdown, which starts only
+                # after setup and pauses while the app is backgrounded:
+                # the app must always end the session, never the provider.
                 "max_session_duration_seconds": (
-                    settings.max_session_seconds
+                    settings.max_session_seconds + SESSION_CAP_HEADROOM_SECONDS
                 ),
                 "access": {
                     name: {"enabled": False}

@@ -38,3 +38,21 @@ def test_replay_turns_block_labels_owner_from_settings():
     ])
     assert block.startswith(settings.owner_name + ":")
     assert "Rubi: Go on." in block
+
+
+def test_each_prompt_has_exactly_one_session_shape():
+    """F10: a reconnect is never also told to open with a question."""
+    cards = [{"title": "The Wantirna house", "prompt": "Who helped move?"}]
+    for open_ended in (True, False):
+        for continuation in (True, False):
+            block = rubi_live_instructions(
+                dossier_text="LIFE SPINE:",
+                suggestions=cards,
+                open_ended=open_ended,
+                continuation=continuation,
+            )
+            assert block.count("SESSION SHAPE:") == 1
+            assert ("reconnection" in block) is continuation
+            assert block.count("The Wantirna house") == (
+                1 if open_ended and not continuation else 0
+            )

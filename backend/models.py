@@ -91,13 +91,6 @@ class DossierRequest(InputModel):
         return value
 
 
-class PrepareRecordRequest(InputModel):
-    topic_directive: str = ""
-    era_id: UUID | None = None
-    arc_id: UUID | None = None
-    moment_id: UUID | None = None
-
-
 class FinishRequest(InputModel):
     session_id: UUID
     mode: Mode
@@ -119,11 +112,6 @@ class FinishRequest(InputModel):
         if self.ended_at < self.started_at:
             self.ended_at = self.started_at
         return self
-
-
-class SessionPatch(InputModel):
-    summary: str | None = None
-    transcript: list[TranscriptTurn] | None = None
 
 
 # ================================================== moments
@@ -202,27 +190,6 @@ class Extraction(InputModel):
         return self
 
 
-class MomentCreate(InputModel):
-    title: str
-    body: str
-    is_turning_point: bool = False
-    date_text: str | None = None
-    year_start: int | None = None
-    year_end: int | None = None
-    people: list[str] = Field(default_factory=list)
-    places: list[str] = Field(default_factory=list)
-    tags: list[str] = Field(default_factory=list)
-    era_ids: list[UUID] = Field(default_factory=list)
-    arc_ids: list[UUID] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def validate_values(self):
-        validate_required_text(self.title, "title")
-        validate_required_text(self.body, "body")
-        validate_year_order(self.year_start, self.year_end)
-        return self
-
-
 class MomentPatch(InputModel):
     title: str | None = None
     body: str | None = None
@@ -247,35 +214,6 @@ class MomentPatch(InputModel):
 
 
 # ================================================== eras & arcs
-
-class EraCreate(InputModel):
-    title: str
-    start_year: int | None = None
-    end_year: int | None = None
-    description: str | None = None
-    baseline_status: BaselineStatus = "pending"
-
-    @model_validator(mode="after")
-    def validate_values(self):
-        validate_required_text(self.title, "title")
-        validate_year_order(self.start_year, self.end_year)
-        return self
-
-
-class EraPatch(InputModel):
-    title: str | None = None
-    start_year: int | None = None
-    end_year: int | None = None
-    description: str | None = None
-    baseline_status: BaselineStatus | None = None
-
-    @model_validator(mode="after")
-    def validate_values(self):
-        if self.title is not None:
-            validate_required_text(self.title, "title")
-        validate_year_order(self.start_year, self.end_year)
-        return self
-
 
 class BaselineRequest(InputModel):
     status: BaselineStatus

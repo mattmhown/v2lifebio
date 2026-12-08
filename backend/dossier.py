@@ -102,10 +102,11 @@ class _Tier:
 def _era_line(era: dict) -> str:
     span = ""
     if era.get("start_year") or era.get("end_year"):
-        span = (
-            f"{era.get('start_year') or '?'}–"
-            f"{era.get('end_year') or '?'} "
+        # An open-ended era (start year, no end) runs to the present.
+        end = era.get("end_year") or (
+            "present" if era.get("start_year") else "?"
         )
+        span = f"{era.get('start_year') or '?'}–{end} "
     title = era.get("title", "")
     description = normalise_space(era.get("description", ""))
     line = f"{span}{title}: {description[:TIER1_DESC_CAP]}".rstrip(": ").strip()
@@ -302,7 +303,6 @@ def build_dossier(
     arcs: list[dict],
     matches: list[dict],
     uncommitted_sessions: list[dict] | None = None,
-    include_spine: bool = True,
 ) -> tuple[str, list[str]]:
     """Pack the fixed-budget dossier.
 
@@ -313,10 +313,7 @@ def build_dossier(
     tokens = tokenize(topic)
     recalled: list[str] = []
 
-    sections: list[str] = []
-
-    if include_spine:
-        sections.append(build_life_spine(eras, arcs))
+    sections: list[str] = [build_life_spine(eras, arcs)]
 
     tier2 = _Tier(TIER2_CAP, header="DEEP MATCHES:")
     tier3 = _Tier(

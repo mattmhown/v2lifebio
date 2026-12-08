@@ -47,8 +47,8 @@ Biographical Model (`Eras`, `Arcs`, `Moments`). The v1 repository
 
 ## Domain model
 
-- **Eras** — 10 contiguous non-overlapping life periods (1988–2026), seeded
-  once, never topic buckets.
+- **Eras** — 10 contiguous non-overlapping life periods (1988–present; the
+  latest era is open-ended), seeded once, never topic buckets.
 - **Arcs** — 6 Core Arcs (`family`, `friendships`, `relationships`,
   `career`, `beliefs`, `health`) plus owner-creatable `storyline` arcs.
 - **Moments** — atomic first-person ("I") memories, M:N linked to eras
@@ -56,7 +56,8 @@ Biographical Model (`Eras`, `Arcs`, `Moments`). The v1 repository
   (`moment_arcs`); turning points flagged with `is_turning_point`.
 
 Exactly 6 tables (`eras`, `arcs`, `sessions`, `moments`, `moment_eras`,
-`moment_arcs`), 3 views (`era_index`, `arc_index`, `moment_index`) and 5
+`moment_arcs`), 4 views (`era_index`, `arc_index`, `moment_index`,
+`session_index`) and 5
 RPCs (`get_bootstrap_payload`, `search_moments_hybrid`, `save_session`,
 `set_moment_links`, `commit_extraction`). Chapters, themes, discovery
 targets, owner profile, entities and the rest of the synthesis layer are
@@ -69,16 +70,17 @@ explicitly deferred to a future version.
 ```
 sql/
   001_schema.sql             6 tables, pg_trgm, generated search columns
-  002_views_and_rpcs.sql     3 views + 5 RPCs (hybrid FTS+trigram search)
+  002_views_and_rpcs.sql     4 views + 5 RPCs (hybrid FTS+trigram search)
   003_seed_eras_and_arcs.sql 10 eras + 6 core arcs (deterministic UUIDs)
-  verify_phase1.sql          acceptance tests A1–A9
+  004_updated_at_and_open_era.sql  updated_at triggers, open-ended latest era
+  verify_phase1.sql          acceptance tests A1–A13
 backend/
   config.py                  env-driven Settings (no CATEGORIES enum)
   db.py                      hardened PostgREST transport (httpx[http2])
   dossier.py                 deterministic ≤7,200-char tiered accumulator
   prompts.py                 Rubi live prompt + extraction rules + tool
   models.py                  strict Pydantic v2 schemas (extra="forbid")
-  main.py                    26 stateless routes
+  main.py                    19 stateless /v1 routes + /health
   sanitise.py                shared anchor verification + extraction filter
   xai.py                     ephemeral client-secret minting (server-only)
   assemblyai.py              record token mint + offline extraction only
@@ -88,7 +90,8 @@ backend/
   scripts/reseed_v2.py       chronological legacy replay CLI
 frontend/
   index.html                 zero-build Vue 3 template (v2 views)
-  styles.css                 Nocturne Brass design system + v2 additions
+  styles.css                 v1 Nocturne Brass design system, kept whole,
+                             + v2 additions (incl. the phone bottom dock)
   sw.js                      atomic APP_SHELL_CRITICAL cache, SKIP_WAITING
   manifest.json, pcm-worklet.js, vendor/vue.global.prod.js, assets/
   js/
@@ -121,7 +124,12 @@ Run the SQL files in order in the Supabase SQL editor:
 1. `sql/001_schema.sql`
 2. `sql/002_views_and_rpcs.sql`
 3. `sql/003_seed_eras_and_arcs.sql`
-4. `sql/verify_phase1.sql` (acceptance checks; expect all PASS)
+4. `sql/004_updated_at_and_open_era.sql`
+5. `sql/verify_phase1.sql` (acceptance checks; expect all PASS)
+
+Upgrading a database that already ran 001–003: re-run
+`sql/002_views_and_rpcs.sql` (every statement is `create or replace`),
+then run `sql/004_updated_at_and_open_era.sql`. Both are safe to re-run.
 
 Then run `backend/scripts/reseed_v2.py` once to replay the 8 committed
 legacy sessions chronologically with an interactive
@@ -243,7 +251,7 @@ Deleted from v1 and gone from v2: every `CARTESIA_*` variable, the
 
 ```
 python3 -m pytest -q                  # from the repo root
-python3 -c "import backend.main"      # 25 routes, imports cleanly
+python3 -c "import backend.main"      # 19 /v1 routes + /health
 node --check frontend/js/*.js frontend/sw.js frontend/pcm-worklet.js
 ```
 
@@ -265,7 +273,7 @@ this tree. Confirm none of the following exist before go-live:
       permissions 600
 - [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
       without the header returns `401 ACCESS_DENIED`
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-v2-2026-12-08-r3`) and
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-v2-2026-12-08-r4`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key
@@ -274,7 +282,7 @@ this tree. Confirm none of the following exist before go-live:
 
 Desktop (Chrome/Safari):
 - [ ] App boots past splash; `/v1/bootstrap`
-      returns 10 eras, ≥6 arcs, matrix, recent sessions
+      returns 10 eras, ≥6 arcs, matrix, recent and pending sessions
 - [ ] Smart Topic Lobby: open conversation and targeted topic both start
 - [ ] Live: Rubi greets, speaks, captions render; tool call
       `load_topic_context` fires once per topic with no stall (deadlock
@@ -295,6 +303,8 @@ Desktop (Chrome/Safari):
 
 iOS Safari (standalone PWA):
 - [ ] Add to Home Screen launches standalone with correct status bar
+- [ ] Bottom dock (phone widths) reaches Story, Lobby, Record, Atlas,
+      Search, Proofing and Sessions; hidden during a live capture
 - [ ] No focus zoom on inputs (16px floor); no rubber-band breakage
 - [ ] Microphone permission prompt; audio audibly clean (no aliasing,
       no feedback echo with speaker-on half-duplex gating)

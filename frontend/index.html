@@ -140,7 +140,7 @@
         </section>
 
         <section
-          v-if="recovery && !capture && view !== 'summary'"
+          v-if="recovery && recoveryIsMeaningful(recovery) && !capture && view !== 'summary'"
           class="notice-banner recovery-banner"
         >
           <div class="notice-copy">
@@ -190,7 +190,7 @@
                 <h2>Talk it through with Rubi</h2>
                 <p>Rubi listens, grounds herself in your archive, and asks one question at a time.</p>
                 <button class="btn btn-brass" @click="setView('live')">
-                  <span class="rail-glyph" v-html="icon('live')"></span>
+                  <span class="cue-icon" v-html="icon('live')"></span>
                   Enter the lobby
                 </button>
               </article>
@@ -200,7 +200,7 @@
                 <h2>Pure transcription</h2>
                 <p>Ten quiet minutes of raw dictation. No agent replies, just your words.</p>
                 <button class="btn btn-ghost" @click="setView('record')">
-                  <span class="rail-glyph" v-html="icon('record')"></span>
+                  <span class="cue-icon" v-html="icon('record')"></span>
                   Open the recorder
                 </button>
               </article>
@@ -316,7 +316,7 @@
 
             <div class="button-row">
               <button class="btn btn-brass" :disabled="!lobbyTargetsChosen()" @click="startLiveSession">
-                <span class="rail-glyph" v-html="icon('mic')"></span>
+                <span class="cue-icon" v-html="icon('mic')"></span>
                 Start the listening room
               </button>
             </div>
@@ -373,11 +373,11 @@
                 class="btn btn-danger"
                 @click="interruptRubi"
               >
-                <span class="rail-glyph" v-html="icon('hand')"></span>
+                <span class="cue-icon" v-html="icon('hand')"></span>
                 Interrupt Rubi
               </button>
               <button class="btn btn-brass" :disabled="capture.finishing" @click="finishCapture">
-                <span class="rail-glyph" v-html="icon('stopSquare')"></span>
+                <span class="cue-icon" v-html="icon('stopSquare')"></span>
                 Finish &amp; save
               </button>
             </div>
@@ -433,7 +433,7 @@
 
             <div class="button-row">
               <button class="btn btn-brass" @click="startRecordSession">
-                <span class="rail-glyph" v-html="icon('record')"></span>
+                <span class="cue-icon" v-html="icon('record')"></span>
                 Start recording
               </button>
             </div>
@@ -475,7 +475,7 @@
 
             <div class="button-row capture-actions">
               <button class="btn btn-brass" :disabled="capture.finishing" @click="finishCapture">
-                <span class="rail-glyph" v-html="icon('stopSquare')"></span>
+                <span class="cue-icon" v-html="icon('stopSquare')"></span>
                 Finish &amp; save
               </button>
             </div>
@@ -493,7 +493,7 @@
             </div>
             <div class="heading-actions">
               <button class="btn btn-ghost btn-small" @click="openArcForm()">
-                <span class="rail-glyph" v-html="icon('plus')"></span>
+                <span class="cue-icon" v-html="icon('plus')"></span>
                 New storyline
               </button>
             </div>
@@ -521,9 +521,7 @@
               >
                 <div class="atlas-era-label" role="rowheader">
                   <strong>{{ row.era.title }}</strong>
-                  <span class="eyebrow">
-                    {{ row.era.start_year }}–{{ row.era.end_year }}
-                  </span>
+                  <span class="eyebrow">{{ eraSpan(row.era) }}</span>
                 </div>
                 <div
                   v-for="cell in row.cells"
@@ -577,7 +575,7 @@
               <li v-for="era in bootstrap.eras" :key="era.id" class="card-25d arc-admin-row">
                 <div>
                   <strong>{{ era.title }}</strong>
-                  <span class="eyebrow">{{ era.start_year }}–{{ era.end_year }}</span>
+                  <span class="eyebrow">{{ eraSpan(era) }}</span>
                   <span class="status-pill" :class="'baseline-' + era.baseline_status">
                     {{ era.baseline_status }}
                   </span>
@@ -637,7 +635,7 @@
 
             <div class="button-row">
               <button class="btn btn-brass" :disabled="searchBusy" @click="runSearch">
-                <span class="rail-glyph" v-html="icon('search')"></span>
+                <span class="cue-icon" v-html="icon('search')"></span>
                 Search
               </button>
             </div>
@@ -668,7 +666,7 @@
                 <p class="moment-body">{{ moment.body }}</p>
                 <div class="heading-actions">
                   <button class="btn btn-ghost btn-small" @click="openMomentEditor(moment.id)">
-                    <span class="rail-glyph" v-html="icon('edit')"></span>
+                    <span class="cue-icon" v-html="icon('edit')"></span>
                     Edit
                   </button>
                 </div>
@@ -713,7 +711,7 @@
                   </span>
                   <button class="btn btn-brass btn-small" @click="openSummary(session.id, session.status === 'saved')">
                     Proof
-                    <span class="rail-glyph" v-html="icon('chevronRight')"></span>
+                    <span class="cue-icon" v-html="icon('chevronRight')"></span>
                   </button>
                 </div>
               </li>
@@ -732,12 +730,13 @@
           </div>
 
           <section class="content-section">
-            <div v-if="!bootstrap.recent_sessions.length" class="empty-inline">
+            <div v-if="ledger.busy && !ledger.rows.length" class="loading-line">Loading…</div>
+            <div v-else-if="!ledger.rows.length" class="empty-inline">
               No sessions yet.
             </div>
             <ul v-else class="session-list">
               <li
-                v-for="session in bootstrap.recent_sessions"
+                v-for="session in ledger.rows"
                 :key="session.id"
                 class="card-25d session-row"
               >
@@ -759,6 +758,11 @@
                 </div>
               </li>
             </ul>
+            <div v-if="ledger.rows.length && !ledger.done" class="button-row">
+              <button class="btn btn-ghost btn-small" :disabled="ledger.busy" @click="loadLedger()">
+                {{ ledger.busy ? 'Loading…' : 'Load more' }}
+              </button>
+            </div>
           </section>
         </section>
 
@@ -838,16 +842,41 @@
           </template>
 
           <template v-if="summaryTab === 'proof'">
-            <section v-if="session.status === 'saved' && !summaryDraft" class="content-section">
+            <section
+              v-if="['saved', 'discarded'].includes(session.status) && !summaryPoll"
+              class="content-section"
+            >
               <div class="empty-state card-25d">
-                <p>This transcript has not been extracted yet.</p>
+                <p v-if="session.status === 'discarded'">
+                  The extraction was discarded. The raw transcript is kept.
+                </p>
+                <p v-else>This transcript has not been extracted yet.</p>
                 <button class="btn btn-brass" :disabled="sessionBusy" @click="processSession">
                   Run extraction
                 </button>
               </div>
             </section>
 
-            <template v-if="summaryDraft">
+            <section v-if="session.status === 'committed'" class="form-card studio-card">
+              <h2 class="form-section-heading">Committed to the archive</h2>
+              <p v-if="session.summary">{{ session.summary }}</p>
+              <ul
+                v-if="session.extraction && session.extraction.moments && session.extraction.moments.length"
+                class="anchor-list"
+              >
+                <li
+                  v-for="(moment, momentIndex) in session.extraction.moments"
+                  :key="momentIndex"
+                  class="turn-note"
+                >
+                  <strong>{{ moment.title }}</strong>
+                  <span v-if="moment.date_text" class="eyebrow">{{ moment.date_text }}</span>
+                </li>
+              </ul>
+              <p class="empty-inline">Edit committed moments from Search.</p>
+            </section>
+
+            <template v-if="summaryDraft && session.status === 'extracted'">
               <section class="form-card studio-card">
                 <h2 class="form-section-heading">Session summary</h2>
                 <label class="field full">
@@ -866,11 +895,24 @@
                   story truly overflows. They are created on commit.
                 </p>
                 <ul class="anchor-list">
-                  <li v-for="proposal in summaryDraft.era_proposals" :key="proposal.temp_id" class="turn-note">
-                    <strong>{{ proposal.title }}</strong>
-                    <span class="eyebrow">
-                      {{ proposal.start_year || '?' }}–{{ proposal.end_year || '?' }}
-                    </span>
+                  <li
+                    v-for="(proposal, proposalIndex) in summaryDraft.era_proposals"
+                    :key="proposal.temp_id"
+                    class="turn-note"
+                  >
+                    <div class="anchor-head">
+                      <strong>{{ proposal.title }}</strong>
+                      <span class="eyebrow">
+                        {{ proposal.start_year || '?' }}–{{ proposal.end_year || '?' }}
+                      </span>
+                      <button
+                        class="icon-button"
+                        @click="dropDraftProposal(proposalIndex)"
+                        aria-label="Remove proposed era"
+                      >
+                        <span class="cue-icon" v-html="icon('close')"></span>
+                      </button>
+                    </div>
                     <p>{{ proposal.description }}</p>
                   </li>
                 </ul>
@@ -1015,7 +1057,7 @@
 
               <div class="button-row commit-row">
                 <button class="btn btn-brass" :disabled="sessionBusy" @click="commitSummary">
-                  <span class="rail-glyph" v-html="icon('check')"></span>
+                  <span class="cue-icon" v-html="icon('check')"></span>
                   Commit {{ (summaryDraft.moments || []).length }} moments
                 </button>
                 <button class="btn btn-ghost" :disabled="sessionBusy" @click="discardSession">
@@ -1133,7 +1175,7 @@
             <div class="button-row">
               <button class="btn btn-brass" :disabled="momentBusy" @click="saveMomentEdits">Save</button>
               <button class="btn btn-ghost" :disabled="momentBusy" @click="deleteEditingMoment">
-                <span class="rail-glyph" v-html="icon('trash')"></span>
+                <span class="cue-icon" v-html="icon('trash')"></span>
                 Delete moment
               </button>
             </div>
@@ -1175,6 +1217,18 @@
           </div>
         </section>
       </main>
+
+      <nav v-if="!capture" class="mobile-dock" aria-label="Primary navigation">
+        <button
+          v-for="item in navigation"
+          :key="item.id"
+          :class="{ active: view === item.id }"
+          @click="setView(item.id)"
+        >
+          <span class="dock-glyph" v-html="item.icon"></span>
+          <span>{{ item.short }}</span>
+        </button>
+      </nav>
     </template>
   </div>
 

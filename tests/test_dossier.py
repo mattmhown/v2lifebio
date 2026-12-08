@@ -187,3 +187,13 @@ def test_recent_momentum_suggestion():
         "recent_sessions": [],
     })
     assert 1 <= len(cards) <= 5
+
+
+def test_open_ended_era_reads_present():
+    """F12: the latest era has no end year and runs to the present."""
+    spine = build_life_spine(
+        [{"title": "Ages 35–present", "description": "", "start_year": 2023,
+          "end_year": None}],
+        [],
+    )
+    assert "2023–present Ages 35–present" in spine

@@ -79,14 +79,25 @@ def rubi_live_instructions(
         dossier_text.strip() or "(empty archive)",
     ]
 
-    if open_ended and suggestions:
+    if open_ended and suggestions and not continuation:
         blocks.append(
             "SUGGESTED TOPICS (offer these only if asked for ideas, at "
             "most three, one at a time):\n"
             + _suggestion_lines(suggestions)
         )
 
-    if open_ended:
+    # Exactly one SESSION SHAPE: a reconnect must never also be told to
+    # open with a first question.
+    if continuation:
+        blocks.append(
+            "SESSION SHAPE: This is a reconnection after a dropped "
+            "connection. Do NOT greet, do NOT introduce yourself, and "
+            "do NOT restart. Acknowledge in half a sentence at most and "
+            "continue exactly where the last turns left off. Call "
+            "load_topic_context only on a major pivot to a different "
+            "topic."
+        )
+    elif open_ended:
         blocks.append(
             "SESSION SHAPE: This is an open-ended session. Open by "
             f"asking {owner} what is on his mind today — or offer a few "
@@ -102,14 +113,6 @@ def rubi_live_instructions(
             "focused first question on the chosen topic and stay there. "
             "Call load_topic_context only on a major pivot to a "
             "different topic."
-        )
-
-    if continuation:
-        blocks.append(
-            "SESSION SHAPE: This is a reconnection after a dropped "
-            "connection. Do NOT greet, do NOT introduce yourself, and "
-            "do NOT restart. Acknowledge in half a sentence at most and "
-            "continue exactly where the last turns left off."
         )
 
     return "\n\n".join(blocks)

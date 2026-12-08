@@ -64,11 +64,10 @@ export class RecordEngine {
       targetRate: this.sampleRate,
       lowpassHz: 7000,
       onFrame: (buffer) => this.queuePcm(buffer),
-      onTrackEnded: () => {
-        this.onStatus(
-          'The microphone was interrupted. Resume audio to continue recording.',
-        );
-      },
+      // A dead mic track never recovers on its own: report a drop so
+      // the timer stops. finish() still sends Terminate on the open
+      // socket, so every finalised turn is kept.
+      onTrackEnded: () => this.handleClose(),
     });
 
     await this.openSocket();

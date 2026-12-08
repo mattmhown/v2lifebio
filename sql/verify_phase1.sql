@@ -1,5 +1,5 @@
 -- Phase 1 acceptance verification. Run in the Supabase SQL editor AFTER
--- 001, 002, 003. Each block maps to one acceptance criterion; every
+-- 001, 002, 003, 004. Each block maps to one acceptance criterion; every
 -- result must match its comment.
 
 -- ===== Setup: one test moment covering Chirnside Park / Wantirna / Nikki =====
@@ -32,8 +32,9 @@ select
   jsonb_array_length((get_bootstrap_payload() -> 'arcs')) as arcs_6_expected,
   jsonb_typeof((get_bootstrap_payload() -> 'era_arc_matrix')) as matrix_type,
   jsonb_typeof((get_bootstrap_payload() -> 'recent_sessions')) as recent_type,
+  jsonb_typeof((get_bootstrap_payload() -> 'pending_sessions')) as pending_type,
   jsonb_typeof((get_bootstrap_payload() -> 'thin_stubs')) as stubs_type;
--- EXPECT: 10 | 6 | array | array | array
+-- EXPECT: 10 | 6 | array | array | array | array
 
 -- ===== A2: hybrid fuzzy search — STT typo 'Churnside' finds 'Chirnside Park' =====
 select title
@@ -59,7 +60,8 @@ from jsonb_to_recordset(search_moments_hybrid(
        (select id from arcs where slug = 'relationships'),
        false, false, 30))
        as r(id uuid, title text, score float);
--- EXPECT: score ~2.25x the same query with p_era_id/p_arc_id null.
+-- EXPECT: score = (A3-style text score + 1) x 2.25 — the linked floor plus
+-- the exact Era x Arc boost.
 
 -- ===== A5: strict filtering =====
 select count(*) as strict_arc_matches
@@ -118,6 +120,47 @@ select set_moment_links(
 );
 -- EXPECT: {"era_count": 1, "arc_count": 0}; the 2011 era link is replaced.
 
+-- ===== A10: dossier mode returns era-linked moments with no text match =====
+select title
+from jsonb_to_recordset(search_moments_hybrid(
+       'Ages 0–5', array['ages'], (select id from eras where start_year = 1988),
+       null, false, false, 30))
+       as r(title text);
+-- EXPECT: 'Buying the Wantirna house with Nikki' (linked to 1988 by A9) is
+-- returned although its text never says "ages".
+
+-- ===== A11: an era proposal that duplicates an existing span reuses it =====
+select save_session(
+  '44444444-4444-4444-8444-444444444444', 'live', 'proposal test',
+  null, null, null, now(), now(),
+  '[{"i":0,"speaker":"user","text":"x"}]'::jsonb, '{}') ->> 'status';
+select commit_extraction(
+  '44444444-4444-4444-8444-444444444444',
+  '{"summary": "x", "era_proposals": [{"temp_id": "p1", "title": "Dup",
+    "start_year": 2011, "end_year": 2016, "description": null}],
+    "moments": [], "baseline_era_refs": []}'::jsonb
+) ->> 'committed';
+select count(*) as eras_2011_2016 from eras where start_year = 2011 and end_year = 2016;
+-- EXPECT: 'saved', then 'true' and 1 — no duplicate-key failure, no
+-- second era.
+
+-- ===== A12: updated_at moves on UPDATE (004 trigger) =====
+update moments set updated_at = now() - interval '1 day'
+where id = '11111111-1111-4111-8111-111111111111';
+update moments set title = title
+where id = '11111111-1111-4111-8111-111111111111';
+select updated_at > now() - interval '1 minute' as updated_at_touched
+from moments where id = '11111111-1111-4111-8111-111111111111';
+-- EXPECT: true
+
+-- ===== A13: the current year always has an era (004 / 003) =====
+select count(*) as eras_covering_this_year
+from eras
+where start_year <= extract(year from now())::int
+  and (end_year is null or end_year >= extract(year from now())::int);
+-- EXPECT: >= 1
+
 -- ===== Cleanup =====
-delete from sessions where id = '22222222-2222-4222-8222-222222222222';
+delete from sessions where id in ('22222222-2222-4222-8222-222222222222',
+                                  '44444444-4444-4444-8444-444444444444');
 delete from moments where id = '11111111-1111-4111-8111-111111111111';
