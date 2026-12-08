@@ -3,7 +3,9 @@
 -- No chapters, themes, moment_links, discovery_targets, owner_profile,
 -- parent_entry_id, or eras.living_summary (all deferred to future synthesis).
 
-create extension if not exists pg_trgm;
+-- Supabase keeps extensions out of the API-exposed public schema.
+create schema if not exists extensions;
+create extension if not exists pg_trgm with schema extensions;
 
 -- 1. Ten contiguous chronological life blocks (1988-2026). Never used for
 --    overlapping topics or relationships — parallel storylines live in arcs.
@@ -94,7 +96,9 @@ create table moments (
 );
 
 create or replace function immutable_array_to_string(text[], text)
-returns text language sql immutable as $$
+returns text language sql immutable
+set search_path = public, extensions, pg_temp
+as $$
   select array_to_string($1, $2);
 $$;
 
@@ -118,7 +122,7 @@ alter table moments
   ) stored;
 
 create index idx_moments_tsv on moments using gin (search_tsv);
-create index idx_moments_trgm on moments using gin (search_trgm gin_trgm_ops);
+create index idx_moments_trgm on moments using gin (search_trgm extensions.gin_trgm_ops);
 create index idx_moments_turning_point on moments (is_turning_point)
   where is_turning_point = true;
 create index idx_moments_year_start on moments (year_start nulls last, created_at desc);
@@ -143,3 +147,13 @@ create table moment_arcs (
 );
 
 create index idx_moment_arcs_arc on moment_arcs (arc_id);
+
+-- Row Level Security on every table, with no policies: the Data API
+-- anon/authenticated roles can read and write nothing. The backend uses
+-- the secret key (service_role), which bypasses RLS.
+alter table eras        enable row level security;
+alter table arcs        enable row level security;
+alter table sessions    enable row level security;
+alter table moments     enable row level security;
+alter table moment_eras enable row level security;
+alter table moment_arcs enable row level security;

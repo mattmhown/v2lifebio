@@ -86,7 +86,8 @@ select save_session(
   ]::uuid[]
 ) ->> 'recalled_moment_ids';
 -- EXPECT: only the real moment id survives (silent intersection), and the
--- row saves with focus_* retained verbatim (soft refs, no FK rejection).
+-- row saves with the dead focus_* ids set to NULL (soft refs: never an FK
+-- rejection, never a dangling pointer).
 
 -- ===== A7: save_session idempotency =====
 select (save_session(

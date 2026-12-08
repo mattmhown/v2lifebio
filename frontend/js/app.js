@@ -154,6 +154,7 @@ Vue.createApp({
 
       recovery: null,
       recoveryBusy: false,
+      starting: false,
 
       toastState: { message: '', kind: 'info' },
       toastTimer: null,
@@ -360,7 +361,9 @@ Vue.createApp({
     },
 
     async startLiveSession() {
-      if (this.capture) return;
+      if (this.capture || this.starting) return;
+
+      this.starting = true;
 
       const body = this.lobbyBody();
 
@@ -378,10 +381,13 @@ Vue.createApp({
           topicDirective: normaliseSpace(this.lobby.topicDirective),
           eraId: this.lobby.eraId || null,
           arcId: this.lobby.arcId || null,
+          momentId: this.lobby.momentId || null,
           openEnded: Boolean(body.open_ended),
         });
       } catch (error) {
         this.toast(error.message, 'error');
+      } finally {
+        this.starting = false;
       }
     },
 
@@ -400,19 +406,26 @@ Vue.createApp({
         phase: 'connecting',
         status: 'Opening the voice connection…',
         statusKind: 'idle',
-        remaining: prepared.max_session_seconds || 600,
-        started_at: new Date().toISOString(),
+        remaining:
+          context.remaining ?? (prepared.max_session_seconds || 600),
+        // A reconnect continues the SAME session: keep its start time.
+        started_at: context.startedAt || new Date().toISOString(),
         sessionId: context.sessionId || prepared.session_id,
         topicDirective: context.topicDirective || '',
         eraId: context.eraId || null,
         arcId: context.arcId || null,
+        momentId: context.momentId || null,
         openEnded: Boolean(context.openEnded),
-        transcript: [],
+        // Prior turns are attached BEFORE the driver starts, so no turn
+        // can land in a temporary array and be lost.
+        transcript: context.transcript || [],
         partial: '',
         caption: '',
         recalledIds: [...(prepared.recalled_moment_ids || [])],
         finishing: false,
-        reconnecting: recentTurns.length > 0,
+        // Not reconnecting once open: a second drop must be recoverable.
+        reconnecting: false,
+        resumed: recentTurns.length > 0,
       };
 
       this.capture = capture;
@@ -425,6 +438,7 @@ Vue.createApp({
         topic_directive: capture.topicDirective,
         era_id: capture.eraId,
         arc_id: capture.arcId,
+        moment_id: capture.momentId,
         recalled_moment_ids: capture.recalledIds,
         started_at: capture.started_at,
         remaining: capture.remaining,
@@ -438,7 +452,9 @@ Vue.createApp({
         instructions: prepared.instructions,
         tools: prepared.tools || [],
         keyterms: KEYTERMS,
-        startSeq: recentTurns.length,
+        // IndexedDB rows are keyed by seq: continue after EVERY prior
+        // turn, or new turns overwrite rows written before the drop.
+        startSeq: capture.transcript.length,
         bargeIn: this.bargeIn,
         onUserPartial: (text) => {
           if (this.capture === capture) capture.partial = text;
@@ -481,10 +497,12 @@ Vue.createApp({
 
         capture.phase = 'active';
         capture.statusKind = 'listening';
-        capture.status = capture.reconnecting
+        capture.status = capture.resumed
           ? 'Reconnected. Continue where you left off.'
           : 'Listening. Take your time.';
       } catch (error) {
+        await driver.finish().catch(() => {});
+        if (this.liveDriver === driver) this.liveDriver = null;
         capture.phase = 'error';
         capture.status = error.message;
         capture.statusKind = 'error';
@@ -496,7 +514,10 @@ Vue.createApp({
     },
 
     async startRecordSession() {
-      if (this.capture) return;
+      if (this.capture || this.starting) return;
+
+      this.starting = true;
+      let engine = null;
 
       const body = {
         topic_directive: normaliseSpace(this.lobby.topicDirective),
@@ -523,6 +544,7 @@ Vue.createApp({
           eraId: this.lobby.eraId || null,
           arcId: this.lobby.arcId || null,
           openEnded: false,
+          momentId: this.lobby.momentId || null,
           transcript: [],
           partial: '',
           caption: '',
@@ -541,13 +563,14 @@ Vue.createApp({
           topic_directive: capture.topicDirective,
           era_id: capture.eraId,
           arc_id: capture.arcId,
+          moment_id: capture.momentId,
           recalled_moment_ids: [],
           started_at: capture.started_at,
           remaining: capture.remaining,
           updated_at: new Date().toISOString(),
         });
 
-        const engine = new RecordEngine({
+        engine = new RecordEngine({
           websocketUrl: prepared.stt.websocket_url,
           token: prepared.stt.token,
           expectedModel: prepared.stt.model,
@@ -591,9 +614,13 @@ Vue.createApp({
         capture.statusKind = 'listening';
         capture.status = 'Recording your words. No agent will answer.';
       } catch (error) {
+        if (engine) await engine.finish().catch(() => {});
+        if (this.recordEngine === engine) this.recordEngine = null;
         this.capture = null;
         this.toast(error.message, 'error');
         return;
+      } finally {
+        this.starting = false;
       }
 
       this.startCountdown();
@@ -740,13 +767,14 @@ Vue.createApp({
             topicDirective: capture.topicDirective,
             eraId: capture.eraId,
             arcId: capture.arcId,
+            momentId: capture.momentId,
             openEnded: false,
+            transcript: capture.transcript,
+            startedAt: capture.started_at,
+            remaining: capture.remaining,
           },
           recentTurns,
         );
-
-        this.capture.transcript = capture.transcript;
-        this.capture.remaining = capture.remaining;
       } catch (error) {
         this.toast(error.message, 'error');
         capture.status = 'Reconnect failed. Finish & Save Now keeps every turn.';
@@ -798,17 +826,54 @@ Vue.createApp({
             topicDirective: meta.topic_directive || '',
             eraId: meta.era_id || null,
             arcId: meta.arc_id || null,
+            momentId: meta.moment_id || null,
             openEnded: false,
+            transcript: (recovery.turns || []).map(
+              (turn, index) => ({ ...turn, seq: index + 1 }),
+            ),
+            startedAt: meta.started_at,
+            remaining: meta.remaining,
           },
           recovery.turns || [],
         );
-
-        this.capture.remaining = meta.remaining ?? this.capture.remaining;
-        this.capture.transcript = (recovery.turns || []).map(
-          (turn, index) => ({ ...turn, seq: index + 1 }),
-        );
       } catch (error) {
         this.toast(error.message, 'error');
+      } finally {
+        this.recoveryBusy = false;
+      }
+    },
+
+    async saveRecovery() {
+      const recovery = this.recovery;
+
+      if (!recovery?.meta || this.recoveryBusy) return;
+
+      this.recoveryBusy = true;
+
+      const meta = recovery.meta;
+      const pending = {
+        sessionId: meta.session_id,
+        mode: meta.mode === 'record' ? 'record' : 'live',
+        topicDirective: meta.topic_directive || '',
+        eraId: meta.era_id || null,
+        arcId: meta.arc_id || null,
+        momentId: meta.moment_id || null,
+        started_at: meta.started_at,
+        // The last locally recorded activity, not the time of this tap.
+        endedAt: meta.updated_at || null,
+        transcript: recovery.turns || [],
+        recalledIds: meta.recalled_moment_ids || [],
+      };
+
+      try {
+        const saved = await this.saveRawSession(pending);
+
+        if (!saved) {
+          this.toast(pending.status || 'The session could not be saved.', 'error');
+          return;
+        }
+
+        await this.afterSessionSaved(saved);
       } finally {
         this.recoveryBusy = false;
       }
@@ -876,7 +941,7 @@ Vue.createApp({
     },
 
     async saveRawSession(capture) {
-      const endedAt = new Date().toISOString();
+      const endedAt = capture.endedAt || new Date().toISOString();
 
       try {
         return await api('/v1/sessions/finish', {
@@ -887,7 +952,7 @@ Vue.createApp({
             topic_directive: capture.topicDirective || '',
             focus_era_id: capture.eraId,
             focus_arc_id: capture.arcId,
-            focus_moment_id: null,
+            focus_moment_id: capture.momentId || null,
             started_at: capture.started_at,
             ended_at: endedAt,
             transcript: capture.transcript.map((turn) => ({
@@ -1311,7 +1376,7 @@ Vue.createApp({
       const session = this.session;
       const draft = this.summaryDraft;
 
-      if (!session || !draft) return;
+      if (!session || !draft || this.sessionBusy) return;
 
       this.sessionBusy = true;
 

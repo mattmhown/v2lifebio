@@ -130,8 +130,16 @@
             </p>
           </div>
           <div class="button-row">
-            <button class="btn btn-brass btn-small" :disabled="recoveryBusy" @click="resumeRecovery">
+            <button
+              v-if="recovery.meta.mode !== 'record'"
+              class="btn btn-brass btn-small"
+              :disabled="recoveryBusy"
+              @click="resumeRecovery"
+            >
               Reconnect &amp; continue
+            </button>
+            <button class="btn btn-ghost btn-small" :disabled="recoveryBusy" @click="saveRecovery">
+              Save now
             </button>
             <button class="btn btn-ghost btn-small" :disabled="recoveryBusy" @click="discardRecovery">
               Discard
@@ -187,7 +195,7 @@
                 @click="lobbyStartFromTopic(topic)"
               >
                 <strong>{{ topic.title }}</strong>
-                <span class="topic-why">{{ topic.why }}</span>
+                <span class="topic-why">{{ topic.prompt }}</span>
               </button>
             </div>
           </section>

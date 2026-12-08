@@ -1,6 +1,6 @@
 /* Life Bio v2 — API transport + delta IndexedDB recovery.
  *
- * All private data flows through api.php (Apache Basic Auth -> FastAPI).
+ * All private data flows through api.php (cURL proxy -> FastAPI).
  * Voice tokens never pass through here: live and record drivers receive
  * short-lived tokens from prepare-live / prepare-record and speak
  * directly to api.x.ai / streaming.assemblyai.com.

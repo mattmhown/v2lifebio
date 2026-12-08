@@ -49,11 +49,13 @@ def tokenize(query: str) -> list[str]:
     """Pre-cleaned deduplicated lowercase tokens for search_moments_hybrid.
 
     len >= 3, stopwords stripped, tsquery-unsafe characters removed.
+    Unicode letters/digits are kept (mirrors SQL [[:alnum:]]) so names
+    like 'Zoë' stay searchable; every tsquery operator is non-alnum.
     """
     seen: set[str] = set()
     tokens: list[str] = []
     for raw in (query or "").lower().split():
-        token = re.sub(r"[^a-z0-9]", "", raw)
+        token = re.sub(r"[\W_]", "", raw)
         if len(token) < 3 or token in STOPWORDS or token in seen:
             continue
         seen.add(token)
@@ -198,11 +200,18 @@ def build_life_spine(
         else:
             break
 
-    arcs_tier = _Tier(
-        TIER1_CAP - header_cost - eras_tier.used,
+    # The newline joining the eras block to the arcs line is budgeted too.
+    joiner_cost = 1 if eras_tier.parts else 0
+    arcs_budget = min(
+        TIER1_ARCS_CAP,
+        TIER1_CAP - header_cost - eras_tier.used - joiner_cost,
     )
+    arcs_tier = _Tier(max(arcs_budget, 0))
     arcs_line = _arc_titles(arcs)
-    if arcs_line:
+    if arcs_line and arcs_budget > 1:
+        if len(arcs_line) > arcs_budget:
+            # Truncate rather than drop: core arc titles come first.
+            arcs_line = arcs_line[: arcs_budget - 1].rstrip(" ,|") + "…"
         arcs_tier.try_add(arcs_line)
 
     return "\n".join(
@@ -353,10 +362,8 @@ def build_dossier(
         sections.append(tier4.text())
 
     dossier = "\n\n".join(section for section in sections if section)
-    assert len(dossier) <= TOTAL_CAP, (
-        "dossier exceeded the 7,200-char ceiling"
-    )
-    return dossier, recalled
+    # Hard ceiling (never an AssertionError -> HTTP 500 mid-call).
+    return dossier[:TOTAL_CAP], recalled
 
 
 def build_suggested_topics(bootstrap: dict) -> list[dict]:

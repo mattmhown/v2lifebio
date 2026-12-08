@@ -8,6 +8,8 @@
 - load_topic_context tool schema shared by prepare-live and reconnect-live.
 """
 
+from datetime import date
+
 from .config import settings
 
 LOAD_TOPIC_CONTEXT_TOOL = {
@@ -151,8 +153,8 @@ def extraction_rules() -> str:
         )
 
     pov_rule = (
-        'Write every moment in first person, "I" — never "Matt", never '
-        '"he", never "the narrator".'
+        'Write every moment in first person, "I" — never '
+        f'"{settings.owner_name}", never "he", never "the narrator".'
         if settings.narrative_pov == "first_person"
         else "Write every moment in third person using the owner's name."
     )
@@ -170,7 +172,7 @@ OUTPUT DISCIPLINE:
 
 YEARS: Infer year_start and year_end from stated ages or eras: {settings.owner_birth_year} + stated age (for example "around age 17" means {settings.owner_birth_year + 17}). When only a span is clear, set both. When nothing is inferable, leave both null and put the spoken phrasing in date_text verbatim ("around age 17").
 
-ERAS: era_refs must contain only the provided era UUIDs, 0 or more. A moment may legitimately have 0 era links (timeless beliefs, ancestry). Only propose a new era via era_proposals if the memory genuinely falls outside {settings.owner_birth_year}-2026.
+ERAS: era_refs must contain only the provided era UUIDs, 0 or more. A moment may legitimately have 0 era links (timeless beliefs, ancestry). Only propose a new era via era_proposals if the memory genuinely falls outside {settings.owner_birth_year}-{date.today().year}.
 
 ARCS: arc_refs must contain only the provided arc UUIDs. Choose every arc that genuinely applies — a single moment can span career and family. Core arcs are broad storylines; storyline arcs are named threads.
 

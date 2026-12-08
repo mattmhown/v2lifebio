@@ -44,8 +44,8 @@ CATEGORY_TO_ARC = {
     "work": "career",
     "family": "family",
     "beliefs": "beliefs",
-    # "people" is ambiguous; the default is relationships and the
-    # interactive prompt lets you override per session.
+    # "people" is ambiguous; it maps to relationships. There is no
+    # per-session override: re-link arcs afterwards in the moment editor.
     "people": "relationships",
     "turning_point": None,
 }
@@ -185,7 +185,10 @@ async def replay_session(row: dict, index: int, total: int) -> bool:
         params={"select": "id,status", "id": f"eq.{row['session_id']}"},
     )
     if existing is not None and existing["status"] == "committed":
-        print("  already committed — skipping save")
+        # Resume path: never re-extract (paid LLM call) or re-commit
+        # (commit_extraction would raise SESSION_ALREADY_COMMITTED).
+        print("  already committed — skipping")
+        return True
     else:
         await db.db().rpc(
             "save_session",
