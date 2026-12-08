@@ -7,7 +7,7 @@
 create schema if not exists extensions;
 create extension if not exists pg_trgm with schema extensions;
 
--- 1. Ten contiguous chronological life blocks (1988-2026). Never used for
+-- 1. Ten contiguous chronological life blocks (1988-present). Never used for
 --    overlapping topics or relationships — parallel storylines live in arcs.
 create table eras (
   id              uuid primary key default gen_random_uuid(),

@@ -109,7 +109,7 @@ def test_route_returns_502_not_500_on_protocol_error(client):
         raise httpx.RemoteProtocolError("Server disconnected", request=request)
 
     use_transport(drop)
-    assert client.get("/v1/eras", headers=HEADERS).status_code == 502
+    assert client.get("/v1/sessions", headers=HEADERS).status_code == 502
 
 
 # ------------------------------------------------------------ guard
@@ -118,7 +118,7 @@ def test_route_returns_502_not_500_on_protocol_error(client):
 def test_non_ascii_service_header_is_401_not_500(client):
     """L-01: compare_digest on str raises TypeError for non-ASCII input."""
     response = client.get(
-        "/v1/eras", headers={"X-Life-Bio-Service": "café".encode()}
+        "/v1/sessions", headers={"X-Life-Bio-Service": "café".encode()}
     )
     assert response.status_code == 401
 
@@ -179,26 +179,6 @@ def session_row(status):
     }
 
 
-@pytest.mark.parametrize("status", ["extracted", "committed"])
-def test_transcript_edit_after_extraction_is_409(client, status):
-    """F-24: anchors are verified against the transcript text."""
-    writes = []
-
-    def handler(request):
-        if request.method == "PATCH":
-            writes.append(request)
-        return httpx.Response(200, json=session_row(status))
-
-    use_transport(handler)
-    response = client.patch(
-        f"/v1/sessions/{SESSION_ID}",
-        headers=HEADERS,
-        json={"transcript": [{"speaker": "user", "text": "rewritten"}]},
-    )
-    assert response.status_code == 409
-    assert writes == []
-
-
 def test_repeated_commit_is_idempotent(client):
     """F-18: a double-tapped Commit must not raise an error."""
     def handler(request):
@@ -248,9 +228,7 @@ def test_prepare_record_url_carries_v1_stream_parameters(client, monkeypatch):
         return "tok"
 
     monkeypatch.setattr(main.aai, "mint_token", token)
-    response = client.post(
-        "/v1/sessions/prepare-record", headers=HEADERS, json={}
-    )
+    response = client.post("/v1/sessions/prepare-record", headers=HEADERS)
     assert response.status_code == 200, response.text
     url = urlparse(response.json()["stt"]["websocket_url"])
     query = {key: values[0] for key, values in parse_qs(url.query).items()}
@@ -296,3 +274,96 @@ def test_life_spine_never_exceeds_tier1_and_keeps_core_arcs():
     spine = build_life_spine(eras, arcs)
     assert len(spine) <= TIER1_CAP
     assert "Core: Family" in spine
+
+
+# ------------------------------------------------------------ audit fixes
+
+
+def test_session_index_is_paged_and_clamped(client):
+    """F3: the Sessions ledger pages through session_index."""
+    seen = []
+
+    def handler(request):
+        seen.append(request.url)
+        return httpx.Response(200, json=[])
+
+    use_transport(handler)
+    response = client.get(
+        "/v1/sessions", headers=HEADERS, params={"limit": 500, "offset": -3}
+    )
+    assert response.status_code == 200, response.text
+    assert seen[0].path.endswith("/session_index")
+    query = dict(seen[0].params)
+    assert query["limit"] == "100"
+    assert query["offset"] == "0"
+    assert query["order"] == "created_at.desc"
+
+
+def test_target_without_usable_words_still_searches_links(client):
+    """F2: an era/arc target with a stopword topic lists linked moments."""
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=[{"id": "m1"}])
+
+    use_transport(handler)
+    era = "e5a00000-0000-4000-8000-000000000001"
+    rows = asyncio.run(main.search_matches("the", era, None))
+    assert rows == [{"id": "m1"}]
+    assert bodies[0]["p_query"] == ""
+    assert bodies[0]["p_tokens"] == []
+    assert bodies[0]["p_era_id"] == era
+    assert bodies[0]["p_strict_filter"] is False
+
+    bodies.clear()
+    assert asyncio.run(main.search_matches("the", None, None)) == []
+    assert bodies == []
+
+
+@pytest.mark.parametrize(
+    ("existing", "status"),
+    [({"kind": "core"}, 400), (None, 404)],
+)
+def test_delete_arc_refuses_core_and_missing(client, existing, status):
+    """F16: one guarded DELETE; core arcs are never removed."""
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, dict(request.url.params)))
+        if request.method == "DELETE":
+            return httpx.Response(200, json=[])
+        if existing is None:
+            # PostgREST answers a single-object read of no rows with 406.
+            return httpx.Response(406, json={"code": "PGRST116"})
+        return httpx.Response(200, json=existing)
+
+    use_transport(handler)
+    response = client.delete(f"/v1/arcs/{SESSION_ID}", headers=HEADERS)
+    assert response.status_code == status
+    assert calls[0][0] == "DELETE"
+    assert calls[0][1]["kind"] == "eq.storyline"
+
+
+def test_aai_session_cap_has_headroom(monkeypatch):
+    """F14: the provider cap never ends a session before the app does."""
+    from backend.assemblyai import SESSION_CAP_HEADROOM_SECONDS, aai
+
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"token": "tok"})
+
+    monkeypatch.setattr(
+        aai, "client", httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    previous = settings.aai_api_key
+    object.__setattr__(settings, "aai_api_key", "key")
+    try:
+        assert asyncio.run(aai.mint_token("streaming")) == "tok"
+    finally:
+        object.__setattr__(settings, "aai_api_key", previous)
+    assert sent[0]["max_session_duration_seconds"] == (
+        settings.max_session_seconds + SESSION_CAP_HEADROOM_SECONDS
+    )

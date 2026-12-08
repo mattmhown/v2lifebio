@@ -327,4 +327,4 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    raise asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

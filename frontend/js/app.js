@@ -82,6 +82,7 @@ const icon = (name) =>
 
 const TIMER_WARN_SECONDS = 120;
 const TIMER_DANGER_SECONDS = 30;
+const LEDGER_PAGE = 30;
 
 const KEYTERMS = [
   'Mooroolbark', 'Coldstream', 'Chirnside Park', 'Wantirna',
@@ -116,6 +117,20 @@ const anchorQuoteMatches = (transcript, turn, quote) => {
   return squash(source.text).includes(squash(quote));
 };
 
+const hasUserSpeech = (turns) => (turns || []).some(
+  (turn) => turn.speaker === 'user' && String(turn.text || '').trim(),
+);
+
+// A reconnect rebuilds context for the topic last loaded mid-call, or
+// else for the session's original target.
+const reconnectFocus = (loaded, original) => (loaded?.topic
+  ? {
+    topic_directive: loaded.topic,
+    era_id: loaded.era_id || null,
+    arc_id: loaded.arc_id || null,
+  }
+  : original);
+
 const statusLabel = (status) => ({
   saved: 'Saved',
   extracted: 'Extracted',
@@ -132,7 +147,7 @@ Vue.createApp({
       refreshing: false,
       view: 'home',
       navigation: [
-        { id: 'home', short: 'Life Story', icon: icon('story') },
+        { id: 'home', short: 'Story', icon: icon('story') },
         { id: 'live', short: 'Lobby', icon: icon('live') },
         { id: 'record', short: 'Record', icon: icon('record') },
         { id: 'atlas', short: 'Atlas', icon: icon('atlas') },
@@ -147,6 +162,7 @@ Vue.createApp({
         arcs: [],
         era_arc_matrix: [],
         recent_sessions: [],
+        pending_sessions: [],
         thin_stubs: [],
         suggested_topics: [],
       },
@@ -193,6 +209,8 @@ Vue.createApp({
       atlasForm: { open: false, id: null, title: '', startYear: '', endYear: '' },
       atlasBusy: false,
 
+      ledger: { rows: [], busy: false, done: false },
+
       session: null,
       sessionBusy: false,
       summaryDraft: null,
@@ -213,9 +231,7 @@ Vue.createApp({
       return this.bootstrap.arcs;
     },
     proofingSessions() {
-      return (this.bootstrap.recent_sessions || []).filter(
-        (session) => ['saved', 'extracted', 'failed'].includes(session.status),
-      );
+      return this.bootstrap.pending_sessions || [];
     },
     eraById() {
       return new Map(this.bootstrap.eras.map((era) => [era.id, era]));
@@ -255,14 +271,6 @@ Vue.createApp({
     greetingName() {
       return this.ownerName || 'there';
     },
-    storyStats() {
-      const moments = (this.bootstrap.eras || []).length;
-      const committed = (this.bootstrap.recent_sessions || []).filter(
-        (session) => session.status === 'committed',
-      ).length;
-
-      return { eras: moments, committed };
-    },
   },
 
   async mounted() {
@@ -275,11 +283,17 @@ Vue.createApp({
 
     if (!this.locked) await this.loadBootstrap();
 
-    this.recovery = await loadRecovery();
+    this.recovery = await this.loadMeaningfulRecovery();
 
     if ('serviceWorker' in navigator) {
       try {
         const registration = await navigator.serviceWorker.register('./sw.js');
+
+        // A build installed during an earlier visit is already waiting.
+        if (registration.waiting && navigator.serviceWorker.controller) {
+          this.updateAvailable = true;
+          this.updateRegistration = registration;
+        }
 
         registration.addEventListener('updatefound', () => {
           const installing = registration.installing;
@@ -315,6 +329,25 @@ Vue.createApp({
       }, 4200);
     },
 
+    /* Local copies holding no user speech (an opened-then-abandoned
+     * session) have nothing to save or resume: clear them instead of
+     * offering a banner that would save an empty transcript. */
+    async loadMeaningfulRecovery() {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const recovery = await loadRecovery();
+
+        if (!recovery?.meta || recoveryIsMeaningful(recovery)) return recovery;
+
+        try {
+          await clearRecovery(recovery.meta.session_id);
+        } catch {
+          return null;
+        }
+      }
+
+      return null;
+    },
+
     async loadBootstrap() {
       this.refreshing = true;
 
@@ -325,6 +358,7 @@ Vue.createApp({
           arcs: [],
           era_arc_matrix: [],
           recent_sessions: [],
+          pending_sessions: [],
           thin_stubs: [],
           suggested_topics: [],
           ...payload,
@@ -377,6 +411,28 @@ Vue.createApp({
       if (view === 'search') {
         this.searchResults = [];
         this.searchSearched = false;
+      }
+
+      if (view === 'sessions') this.loadLedger(true);
+    },
+
+    async loadLedger(reset = false) {
+      if (this.ledger.busy) return;
+
+      this.ledger.busy = true;
+
+      const offset = reset ? 0 : this.ledger.rows.length;
+
+      try {
+        const rows = await api(
+          `/v1/sessions?limit=${LEDGER_PAGE}&offset=${offset}`,
+        );
+        this.ledger.rows = reset ? rows : [...this.ledger.rows, ...rows];
+        this.ledger.done = rows.length < LEDGER_PAGE;
+      } catch (error) {
+        this.toast(error.message, 'error');
+      } finally {
+        this.ledger.busy = false;
       }
     },
 
@@ -460,6 +516,8 @@ Vue.createApp({
         arcId: context.arcId || null,
         momentId: context.momentId || null,
         openEnded: Boolean(context.openEnded),
+        // The last load_topic_context target, for reconnects.
+        loadedTarget: context.loadedTarget || null,
         // Prior turns are attached BEFORE the driver starts, so no turn
         // can land in a temporary array and be lost.
         transcript: context.transcript || [],
@@ -484,6 +542,7 @@ Vue.createApp({
         arc_id: capture.arcId,
         moment_id: capture.momentId,
         recalled_moment_ids: capture.recalledIds,
+        loaded_target: capture.loadedTarget,
         started_at: capture.started_at,
         remaining: capture.remaining,
         updated_at: new Date().toISOString(),
@@ -512,15 +571,17 @@ Vue.createApp({
           capture.caption = '';
           this.commitCaptureTurn(capture, turn);
         },
-        onToolLoaded: (dossier) => {
+        onToolLoaded: (dossier, target) => {
           const recalled = dossier.recalled_moment_ids || [];
 
           capture.recalledIds = [
             ...new Set([...capture.recalledIds, ...recalled]),
           ];
+          if (target) capture.loadedTarget = target;
 
           patchSessionMeta(capture.sessionId, {
             recalled_moment_ids: capture.recalledIds,
+            loaded_target: capture.loadedTarget,
             updated_at: new Date().toISOString(),
           }).catch(() => {});
         },
@@ -563,17 +624,9 @@ Vue.createApp({
       this.starting = true;
       let engine = null;
 
-      const body = {
-        topic_directive: normaliseSpace(this.lobby.topicDirective),
-        era_id: this.lobby.eraId || null,
-        arc_id: this.lobby.arcId || null,
-        moment_id: this.lobby.momentId || null,
-      };
-
       try {
         const prepared = await api('/v1/sessions/prepare-record', {
           method: 'POST',
-          body,
         });
 
         const capture = {
@@ -644,7 +697,8 @@ Vue.createApp({
             if (this.capture !== capture || capture.finishing) return;
 
             capture.phase = 'error';
-            capture.status = 'The transcription connection ended unexpectedly.';
+            capture.status =
+              'Recording stopped unexpectedly. Finish & save keeps every turn.';
             capture.statusKind = 'error';
             this.stopCountdown();
           },
@@ -789,9 +843,11 @@ Vue.createApp({
           method: 'POST',
           body: {
             session_id: capture.sessionId,
-            topic_directive: capture.topicDirective,
-            era_id: capture.eraId,
-            arc_id: capture.arcId,
+            ...reconnectFocus(capture.loadedTarget, {
+              topic_directive: capture.topicDirective,
+              era_id: capture.eraId,
+              arc_id: capture.arcId,
+            }),
             recalled_moment_ids: capture.recalledIds,
             recent_turns: recentTurns,
           },
@@ -813,6 +869,7 @@ Vue.createApp({
             arcId: capture.arcId,
             momentId: capture.momentId,
             openEnded: false,
+            loadedTarget: capture.loadedTarget,
             transcript: capture.transcript,
             startedAt: capture.started_at,
             remaining: capture.remaining,
@@ -842,9 +899,11 @@ Vue.createApp({
           method: 'POST',
           body: {
             session_id: meta.session_id,
-            topic_directive: meta.topic_directive || '',
-            era_id: meta.era_id || null,
-            arc_id: meta.arc_id || null,
+            ...reconnectFocus(meta.loaded_target, {
+              topic_directive: meta.topic_directive || '',
+              era_id: meta.era_id || null,
+              arc_id: meta.arc_id || null,
+            }),
             recalled_moment_ids: meta.recalled_moment_ids || [],
             recent_turns: (recovery.turns || []).slice(-8).map((turn) => ({
               speaker: turn.speaker,
@@ -872,6 +931,7 @@ Vue.createApp({
             arcId: meta.arc_id || null,
             momentId: meta.moment_id || null,
             openEnded: false,
+            loadedTarget: meta.loaded_target || null,
             transcript: (recovery.turns || []).map(
               (turn, index) => ({ ...turn, seq: index + 1 }),
             ),
@@ -891,6 +951,11 @@ Vue.createApp({
       const recovery = this.recovery;
 
       if (!recovery?.meta || this.recoveryBusy) return;
+
+      if (!recoveryIsMeaningful(recovery)) {
+        await this.discardRecovery();
+        return;
+      }
 
       this.recoveryBusy = true;
 
@@ -976,6 +1041,17 @@ Vue.createApp({
           this.recordEngine = null;
         }
       } catch {}
+
+      // No user speech: saving would store an empty transcript and run
+      // an extraction over nothing. Close the session cleanly instead.
+      if (!hasUserSpeech(capture.transcript)) {
+        await clearRecovery(capture.sessionId).catch(() => {});
+        this.capture = null;
+        this.recovery = null;
+        this.view = 'home';
+        this.toast('Nothing was said, so nothing was saved.', 'info');
+        return;
+      }
 
       const saved = await this.saveRawSession(capture);
 
@@ -1171,76 +1247,34 @@ Vue.createApp({
         (moment.eras || []).some((era) => era.id === eraId));
     },
 
-    async toggleMomentEra(eraId) {
+    /* Era/arc/turning-point toggles only change the open editor; Save
+     * sends every field in one PATCH, so a toggle can never discard
+     * unsaved text edits. */
+    toggleMomentEra(eraId) {
       const moment = this.editingMoment;
 
       if (!moment) return;
 
-      const linked = (moment.eras || []).some((era) => era.id === eraId);
-      const eraIds = linked
-        ? (moment.eras || []).filter((era) => era.id !== eraId).map((era) => era.id)
-        : [...(moment.eras || []).map((era) => era.id), eraId];
-
-      this.momentBusy = true;
-
-      try {
-        this.editingMoment = await api(
-          `/v1/moments/${moment.id}`,
-          { method: 'PATCH', body: { era_ids: eraIds } },
-        );
-        await this.loadBootstrap();
-      } catch (error) {
-        this.toast(error.message, 'error');
-      } finally {
-        this.momentBusy = false;
-      }
+      const eras = moment.eras || [];
+      moment.eras = eras.some((era) => era.id === eraId)
+        ? eras.filter((era) => era.id !== eraId)
+        : [...eras, { id: eraId, title: this.eraTitle(eraId) }];
     },
 
-    async toggleMomentArc(arcId) {
+    toggleMomentArc(arcId) {
       const moment = this.editingMoment;
 
       if (!moment) return;
 
-      const linked = (moment.arcs || []).some((arc) => arc.id === arcId);
-      const arcIds = linked
-        ? (moment.arcs || []).filter((arc) => arc.id !== arcId).map((arc) => arc.id)
-        : [...(moment.arcs || []).map((arc) => arc.id), arcId];
-
-      this.momentBusy = true;
-
-      try {
-        this.editingMoment = await api(
-          `/v1/moments/${moment.id}`,
-          { method: 'PATCH', body: { arc_ids: arcIds } },
-        );
-        await this.loadBootstrap();
-      } catch (error) {
-        this.toast(error.message, 'error');
-      } finally {
-        this.momentBusy = false;
-      }
+      const arcs = moment.arcs || [];
+      moment.arcs = arcs.some((arc) => arc.id === arcId)
+        ? arcs.filter((arc) => arc.id !== arcId)
+        : [...arcs, { id: arcId, title: this.arcTitle(arcId) }];
     },
 
-    async toggleMomentTurningPoint() {
-      const moment = this.editingMoment;
-
-      if (!moment) return;
-
-      this.momentBusy = true;
-
-      try {
-        this.editingMoment = await api(
-          `/v1/moments/${moment.id}`,
-          {
-            method: 'PATCH',
-            body: { is_turning_point: !moment.is_turning_point },
-          },
-        );
-        await this.loadBootstrap();
-      } catch (error) {
-        this.toast(error.message, 'error');
-      } finally {
-        this.momentBusy = false;
+    toggleMomentTurningPoint() {
+      if (this.editingMoment) {
+        this.editingMoment.is_turning_point = !this.editingMoment.is_turning_point;
       }
     },
 
@@ -1259,12 +1293,15 @@ Vue.createApp({
             body: {
               title: normaliseSpace(moment.title),
               body: String(moment.body || '').trim(),
+              is_turning_point: Boolean(moment.is_turning_point),
               date_text: normaliseSpace(moment.date_text) || null,
               year_start: asInt(moment.year_start),
               year_end: asInt(moment.year_end),
               people: moment.people || [],
               places: moment.places || [],
               tags: moment.tags || [],
+              era_ids: (moment.eras || []).map((era) => era.id),
+              arc_ids: (moment.arcs || []).map((arc) => arc.id),
             },
           },
         );
@@ -1416,6 +1453,16 @@ Vue.createApp({
       this.summaryDraft.moments.splice(momentIndex, 1);
     },
 
+    dropDraftProposal(proposalIndex) {
+      const [proposal] = this.summaryDraft.era_proposals.splice(proposalIndex, 1);
+
+      for (const moment of this.summaryDraft.moments || []) {
+        moment.era_refs = (moment.era_refs || []).filter(
+          (ref) => ref !== proposal.temp_id,
+        );
+      }
+    },
+
     async commitSummary() {
       const session = this.session;
       const draft = this.summaryDraft;
@@ -1500,6 +1547,7 @@ Vue.createApp({
     /* ------------------------------------------------ misc */
 
     statusLabel,
+    recoveryIsMeaningful,
 
     arcTitle(arcId) {
       return this.arcById.get(arcId)?.title || 'Unknown storyline';
@@ -1507,6 +1555,12 @@ Vue.createApp({
 
     eraTitle(eraId) {
       return this.eraById.get(eraId)?.title || 'Unknown era';
+    },
+
+    // The latest era is open-ended: no end year means "present".
+    eraSpan(era) {
+      if (era.start_year == null && era.end_year == null) return '';
+      return `${era.start_year ?? '?'}–${era.end_year ?? 'present'}`;
     },
 
     turnSpeakerLabel(speaker) {

@@ -1,5 +1,5 @@
-const CACHE_NAME = 'life-bio-v2-2026-12-08-r3';
-const BUILD_ID = 'life-bio-v2-2026-12-07-r1';
+const CACHE_NAME = 'life-bio-v2-2026-12-08-r4';
+const BUILD_ID = 'life-bio-v2-2026-12-08-r4';
 
 // Every ES module of the v2 app is critical: missing one module would
 // break the app shell on the next offline launch. The list must be
@@ -31,10 +31,12 @@ self.addEventListener('install', (event) => {
   // Do not replace an active voice client without the owner's explicit action.
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
-    await cache.addAll(APP_SHELL_CRITICAL);
+    // Bypass the HTTP cache so a new worker never precaches stale files.
+    const fresh = (url) => new Request(url, { cache: 'reload' });
+    await cache.addAll(APP_SHELL_CRITICAL.map(fresh));
     await Promise.all(
       APP_SHELL_OPTIONAL.map((url) => (
-        cache.add(url).catch(() => {})
+        cache.add(fresh(url)).catch(() => {})
       )),
     );
   })());
@@ -96,18 +98,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // The shell is served from this worker's own cache, so index.html and
+  // the cache-first modules always come from the same build. A new build
+  // arrives through the worker update banner, never as a half-mixed shell.
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          const copy = response.clone();
-          caches.open(CACHE_NAME)
-            .then((cache) => cache.put('./index.html', copy))
-            .catch(() => {});
-
-          return response;
-        })
-        .catch(() => caches.match('./index.html')),
+      caches.match('./index.html', { cacheName: CACHE_NAME })
+        .then((cached) => cached || fetch(request)),
     );
     return;
   }

@@ -1,7 +1,10 @@
--- Life Bio v2 — 3 read views + 5 atomic RPCs.
+-- Life Bio v2 — 4 read views + 5 atomic RPCs.
 -- Every common UI read and transactional write is a single PostgREST
 -- round-trip. No view or RPC below touches chapters, themes, or any other
 -- deferred synthesis concept.
+--
+-- Re-runnable: every object is CREATE OR REPLACE, so an existing project
+-- picks up changes by running this file again.
 
 -- ============================================================ views
 
@@ -53,6 +56,16 @@ select
   ), '[]'::jsonb) as arcs
 from moments m;
 
+-- Session list rows without the (large) transcript body.
+create or replace view session_index
+with (security_invoker = true) as
+select
+  s.id, s.mode, s.status, s.topic_directive, s.focus_era_id,
+  s.focus_arc_id, s.focus_moment_id, s.started_at, s.ended_at, s.summary,
+  s.process_error, s.created_at, s.updated_at, s.recalled_moment_ids,
+  jsonb_array_length(s.transcript) as turn_count
+from sessions s;
+
 -- ============================================================ helpers
 
 create or replace function is_uuid(value text)
@@ -102,14 +115,17 @@ as $$
     'recent_sessions', coalesce((
       select jsonb_agg(to_jsonb(s) order by s.created_at desc)
       from (
-        select id, mode, status, topic_directive, focus_era_id, focus_arc_id,
-               focus_moment_id, started_at, ended_at, summary, process_error,
-               created_at, updated_at, recalled_moment_ids,
-               jsonb_array_length(transcript) as turn_count
-        from sessions
+        select * from session_index
         order by created_at desc
         limit 12
       ) s
+    ), '[]'::jsonb),
+    -- Every session still awaiting proofing, however old: the Proofing
+    -- queue must never lose one behind the 12-row recent list.
+    'pending_sessions', coalesce((
+      select jsonb_agg(to_jsonb(s) order by s.created_at desc)
+      from session_index s
+      where s.status in ('saved', 'extracted', 'failed')
     ), '[]'::jsonb),
     'thin_stubs', coalesce((
       select jsonb_agg(to_jsonb(t))
@@ -155,7 +171,10 @@ $$;
 -- (too short / stopwords) returns [] rather than an unrelated dump.
 -- p_strict_filter = true  -> Search UI: hard era/arc/turning-point filters.
 -- p_strict_filter = false -> Context dossier: archive-wide search with a
---   1.5x boost per matching era/arc (2.25x exact Era x Arc).
+--   1.5x boost per matching era/arc (2.25x exact Era x Arc). Moments
+--   LINKED to the targeted era/arc are candidates even with no text hit,
+--   and score (text + 1) x boost, so they outrank weak fuzzy matches
+--   elsewhere while strong topic matches still rank first.
 create or replace function search_moments_hybrid(
   p_query text default '',
   p_tokens text[] default null,
@@ -242,47 +261,46 @@ begin
     select
       mi.*,
       (
-        coalesce(ts_rank_cd(mm.search_tsv, tsq), 0) * 3.0
-        + coalesce((
-            select sum(word_similarity(tok, mm.search_trgm))
-            from unnest(clean_tokens) as u(tok)
-            where word_similarity(tok, mm.search_trgm) >= 0.45
-          ), 0)
+        h.text_score
+        + case when not p_strict_filter and (h.era_hit or h.arc_hit)
+               then 1.0 else 0.0 end
       )
       * case
           when p_strict_filter then 1.0
-          else
-            (case when p_era_id is not null and exists (
-                    select 1 from moment_eras me
-                    where me.moment_id = mi.id and me.era_id = p_era_id)
-                  then 1.5 else 1.0 end)
-            * (case when p_arc_id is not null and exists (
-                    select 1 from moment_arcs ma
-                    where ma.moment_id = mi.id and ma.arc_id = p_arc_id)
-                  then 1.5 else 1.0 end)
+          else (case when h.era_hit then 1.5 else 1.0 end)
+             * (case when h.arc_hit then 1.5 else 1.0 end)
         end
       as score
     from moment_index mi
     join moments mm on mm.id = mi.id
-    where (
-            mm.search_tsv @@ tsq
-            or exists (
-              select 1
+    cross join lateral (
+      select
+        coalesce(ts_rank_cd(mm.search_tsv, tsq), 0) * 3.0
+          + coalesce((
+              select sum(word_similarity(tok, mm.search_trgm))
               from unnest(clean_tokens) as u(tok)
               where word_similarity(tok, mm.search_trgm) >= 0.45
-            )
+            ), 0) as text_score,
+        (
+          mm.search_tsv @@ tsq
+          or exists (
+            select 1
+            from unnest(clean_tokens) as u(tok)
+            where word_similarity(tok, mm.search_trgm) >= 0.45
           )
+        ) as text_hit,
+        (p_era_id is not null and exists (
+          select 1 from moment_eras me
+          where me.moment_id = mm.id and me.era_id = p_era_id)) as era_hit,
+        (p_arc_id is not null and exists (
+          select 1 from moment_arcs ma
+          where ma.moment_id = mm.id and ma.arc_id = p_arc_id)) as arc_hit
+    ) h
+    where (h.text_hit or (not p_strict_filter and (h.era_hit or h.arc_hit)))
       and (not p_turning_point_only or mi.is_turning_point)
       and (
         not p_strict_filter
-        or (
-          (p_era_id is null or exists (
-            select 1 from moment_eras me
-            where me.moment_id = mi.id and me.era_id = p_era_id))
-          and (p_arc_id is null or exists (
-            select 1 from moment_arcs ma
-            where ma.moment_id = mi.id and ma.arc_id = p_arc_id))
-        )
+        or ((p_era_id is null or h.era_hit) and (p_arc_id is null or h.arc_hit))
       )
     order by score desc, mi.year_start asc nulls last, mi.created_at desc
     limit greatest(p_limit, 1)
@@ -417,6 +435,8 @@ declare
   era_map      jsonb  := '{}'::jsonb;
   proposal     jsonb;
   new_era_id   uuid;
+  span_start   int;
+  span_end     int;
   moment       jsonb;
   new_moment_id uuid;
   anchor       jsonb;
@@ -443,16 +463,30 @@ begin
       continue;
     end if;
 
-    insert into eras (title, start_year, end_year, description)
-    values (
-      coalesce(proposal->>'title', 'Untitled era'),
-      case when (proposal->>'start_year') ~ '^\d{4}$'
-           then (proposal->>'start_year')::int end,
-      case when (proposal->>'end_year') ~ '^\d{4}$'
-           then (proposal->>'end_year')::int end,
-      coalesce(proposal->>'description', '')
-    )
-    returning id into new_era_id;
+    span_start := case when (proposal->>'start_year') ~ '^\d{4}$'
+                       then (proposal->>'start_year')::int end;
+    span_end   := case when (proposal->>'end_year') ~ '^\d{4}$'
+                       then (proposal->>'end_year')::int end;
+
+    -- A proposal whose span already exists links to that era instead of
+    -- violating idx_eras_span and rolling back the whole commit.
+    new_era_id := null;
+    if span_start is not null and span_end is not null then
+      select e.id into new_era_id
+      from eras e
+      where e.start_year = span_start and e.end_year = span_end;
+    end if;
+
+    if new_era_id is null then
+      insert into eras (title, start_year, end_year, description)
+      values (
+        coalesce(proposal->>'title', 'Untitled era'),
+        span_start,
+        span_end,
+        coalesce(proposal->>'description', '')
+      )
+      returning id into new_era_id;
+    end if;
 
     era_map := era_map || jsonb_build_object(proposal->>'temp_id', new_era_id);
   end loop;
