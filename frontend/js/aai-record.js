@@ -10,6 +10,9 @@
  *     (prevents v3 error 3007 and lost final words).
  *   - Final turns deduplicated by turn_order; cumulative Turn
  *     snapshots overwrite the partial until end_of_turn.
+ *   - Finals are kept whether or not they are formatted; a formatted
+ *     copy of the same turn wins if it arrives. Words still showing as
+ *     a partial when Finish is tapped are kept as the last turn.
  */
 
 const TERMINAL_WAIT_MS = 8000;
@@ -50,6 +53,8 @@ export class RecordEngine {
     this.closed = false;
 
     this.committedTurnOrders = new Set();
+    this.pendingFinals = new Map();
+    this.lastPartial = null;
     this.turnSeq = 0;
     this.terminalWaiters = [];
   }
@@ -174,32 +179,35 @@ export class RecordEngine {
 
     if (message.type === 'Turn') {
       const text = String(message.transcript || '');
+      const order = Number.isInteger(message.turn_order)
+        ? String(message.turn_order)
+        : null;
 
-      if (!message.end_of_turn || message.turn_is_formatted === false) {
+      // A new turn means every earlier unformatted final is settled.
+      this.flushPendingFinals(order);
+
+      if (!message.end_of_turn) {
+        this.lastPartial = { order, text };
         this.onUserPartial(text);
         return;
       }
 
+      this.lastPartial = null;
       this.onUserPartial('');
 
-      const order = Number.isInteger(message.turn_order)
-        ? String(message.turn_order)
-        : `unknown-${this.turnSeq}`;
+      if (message.turn_is_formatted === false) {
+        // Kept, not dropped: committed when a formatted copy of the same
+        // turn arrives, when the next turn starts, or at finish.
+        if (order !== null && !this.committedTurnOrders.has(order)) {
+          this.pendingFinals.set(order, text);
+        } else if (order === null) {
+          this.commitTurn(null, text);
+        }
+        return;
+      }
 
-      if (this.committedTurnOrders.has(order)) return;
-      this.committedTurnOrders.add(order);
-
-      const trimmed = text.trim();
-
-      if (!trimmed) return;
-
-      this.turnSeq += 1;
-      this.onUserTurn({
-        seq: this.turnSeq,
-        speaker: 'user',
-        text: trimmed,
-        stopped_early: false,
-      });
+      this.pendingFinals.delete(order);
+      this.commitTurn(order, text);
       return;
     }
 
@@ -217,6 +225,33 @@ export class RecordEngine {
 
       this.terminationError = detail;
       this.onError(detail);
+    }
+  }
+
+  commitTurn(order, text) {
+    const key = order ?? `unknown-${this.turnSeq}`;
+
+    if (this.committedTurnOrders.has(key)) return;
+    this.committedTurnOrders.add(key);
+
+    const trimmed = String(text || '').trim();
+
+    if (!trimmed) return;
+
+    this.turnSeq += 1;
+    this.onUserTurn({
+      seq: this.turnSeq,
+      speaker: 'user',
+      text: trimmed,
+      stopped_early: false,
+    });
+  }
+
+  flushPendingFinals(exceptOrder = null) {
+    for (const [order, text] of [...this.pendingFinals]) {
+      if (order === exceptOrder) continue;
+      this.pendingFinals.delete(order);
+      this.commitTurn(order, text);
     }
   }
 
@@ -283,6 +318,17 @@ export class RecordEngine {
     }
 
     this.closed = true;
+
+    // Keep every word said before Finish: unformatted finals, then any
+    // words still showing as a partial.
+    this.flushPendingFinals();
+
+    if (this.lastPartial?.text?.trim()) {
+      this.commitTurn(this.lastPartial.order, this.lastPartial.text);
+    }
+
+    this.lastPartial = null;
+    this.onUserPartial('');
 
     if (this.ws) {
       try { this.ws.close(); } catch {}
