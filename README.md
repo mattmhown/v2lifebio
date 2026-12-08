@@ -112,6 +112,10 @@ tests/                       pytest: dossier ceiling, anchors, extraction
 
 ## Deployment
 
+**New here? Follow [DEPLOYMENT.md](DEPLOYMENT.md)**, a step-by-step setup and
+deployment guide with a test after every part. The sections below are the
+reference notes it is built from.
+
 ### 1. Supabase
 
 On a project that still holds the v1 schema, first run
@@ -125,7 +129,8 @@ Run the SQL files in order in the Supabase SQL editor:
 2. `sql/002_views_and_rpcs.sql`
 3. `sql/003_seed_eras_and_arcs.sql`
 4. `sql/004_updated_at_and_open_era.sql`
-5. `sql/verify_phase1.sql` (acceptance checks; expect all PASS)
+5. `sql/verify_phase1.sql` (acceptance checks; run one block at a time,
+   because the SQL Editor shows only the last result of a run)
 
 Upgrading a database that already ran 001–003: re-run
 `sql/002_views_and_rpcs.sql` (every statement is `create or replace`),
