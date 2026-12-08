@@ -1,694 +1,564 @@
-/* Life Bio v2 — Grok Voice 3.0 realtime Live driver.
+/*
+ * Grok Voice realtime driver for Live mode (plan 6.2 rules 3-6).
  *
- * Browser -> wss://api.x.ai/v1/realtime directly. Audio and the
- * ephemeral client secret never touch api.php or FastAPI.
+ * - Direct browser WebSocket with the server-minted ephemeral secret
+ *   (subprotocol xai-client-secret.<token>); no audio touches the Droplet.
+ * - Deadlock-free tool continuation: the dossier fetch and the active
+ *   response's response.done are awaited together, then
+ *   function_call_output + response.create are sent.
+ * - Input transcripts are cumulative snapshots (.updated replaces the
+ *   partial); user turns commit on .completed, deduplicated by item_id.
+ * - Safe half-duplex by default: mic frames are held while Rubi's response
+ *   or playback is active (v1's holdMicrophone). Interrupt stops every
+ *   scheduled buffer, sends response.cancel and marks the turn stopped
+ *   early. The optional headphones mode keeps the mic open and cancels
+ *   playback on input_audio_buffer.speech_started.
+ * - An unexpected close is reported as a drop so the app can freeze the
+ *   timer and offer Reconnect & Continue or Finish & Save Now.
  *
- * Wire notes (Phase 0-validated shapes, from the harness):
- *   - subprotocol `xai-client-secret.<token>`, ?model= in the URL
- *   - session.update carries voice / instructions / tools /
- *     turn_detection {type:'server_vad'} / audio formats
- *   - input audio is JSON base64 `input_audio_buffer.append`
- *   - output audio arrives as base64 PCM16 @ 24 kHz deltas
- *
- * Mandatory rules implemented here:
- *   1. Deadlock-free tool continuation: `load_topic_context` awaits
- *      Promise.all([dossier, activeResponseDone]) BEFORE sending
- *      function_call_output + response.create — never wait for
- *      response.done after the output is sent.
- *   2. Cumulative input transcripts: `.updated` snapshots overwrite
- *      the partial; user turns commit once on `.completed`, deduped
- *      by item_id. Assistant captions commit on
- *      response.output_audio_transcript.done.
- *   3. Half-duplex default: mic frames are dropped while Rubi plays.
- *      Interrupt button stops every AudioBufferSourceNode, sends
- *      response.cancel, marks the active assistant turn
- *      stopped_early, and reopens the mic. Optional headphones
- *      barge-in keeps the mic open during playback and cancels it on
- *      input_audio_buffer.speech_started.
+ * Handlers: onUserPartial(text), onUserFinal(text), onAssistantCaption(text),
+ * onAssistantFinal(text, {stopped}), onAssistantStopped(), onSpeaking(bool),
+ * onToolCall(args) -> Promise<string>, onDrop(reason), onError(detail).
  */
 
-const PLAYBACK_DRAIN_POLL_MS = 250;
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SETUP_TIMEOUT_MS = 20000;
+const RATE = 24000;
+const TRANSCRIPT_ORDER_WAIT_MS = 3000;
+const DRAIN_POLL_MS = 40;
+const TOOL_FALLBACK =
+  '(The archive could not be reached. Continue from the conversation ' +
+  'alone; do not invent recorded details.)';
 
-function pcm16ToBase64(int16) {
-  const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+function base64FromInt16(frame) {
+  const bytes = new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
   let binary = '';
-
-  for (let index = 0; index < bytes.length; index += 1) {
-    binary += String.fromCharCode(bytes[index]);
+  const chunk = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunk));
   }
-
   return btoa(binary);
 }
 
-function base64ToPcm16(base64) {
-  const binary = atob(base64);
-  const buffer = new ArrayBuffer(binary.length);
-  const view = new Uint8Array(buffer);
-
+function int16FromBase64(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
-    view[index] = binary.charCodeAt(index);
+    bytes[index] = binary.charCodeAt(index);
   }
-
-  return new Int16Array(buffer);
+  return new Int16Array(bytes.buffer, 0, Math.floor(bytes.length / 2));
 }
 
+const noop = () => {};
+
 export class GrokLive {
-  constructor({
-    token,
-    model,
-    voice,
-    instructions,
-    tools = [],
-    keyterms = [],
-    startSeq = 0,
-    bargeIn = false,
-    onUserPartial,
-    onUserTurn,
-    onAssistantCaption,
-    onAssistantTurn,
-    onToolLoaded,
-    onStatus,
-    onError,
-    onDrop,
-  }) {
-    this.token = token;
-    this.model = model;
-    this.voice = voice;
-    this.instructions = instructions;
-    this.tools = tools;
-    this.keyterms = keyterms;
+  constructor({ prep, capture, bargeIn = false, handlers = {} }) {
+    this.prep = prep;
+    this.capture = capture;
     this.bargeIn = bargeIn;
+    this.h = {
+      onUserPartial: noop,
+      onUserFinal: noop,
+      onAssistantCaption: noop,
+      onAssistantFinal: noop,
+      onAssistantStopped: noop,
+      onSpeaking: noop,
+      onToolCall: async () => TOOL_FALLBACK,
+      onDrop: noop,
+      onError: noop,
+      ...handlers,
+    };
 
-    this.onUserPartial = onUserPartial || (() => {});
-    this.onUserTurn = onUserTurn || (() => {});
-    this.onAssistantCaption = onAssistantCaption || (() => {});
-    this.onAssistantTurn = onAssistantTurn || (() => {});
-    this.onToolLoaded = onToolLoaded || (() => {});
-    this.onStatus = onStatus || (() => {});
-    this.onError = onError || (() => {});
-    this.onDrop = onDrop || (() => {});
-
-    this.sampleRate = 24000;
     this.ws = null;
-    this.context = null;
-    this.mic = null;
-
     this.ready = false;
-    this.closed = false;
-    this.finishing = false;
-    this.interrupted = false;
+    this.closing = false;
 
-    this.committedItemIds = new Set();
-    // Continues the delta-IndexedDB sequence across reconnects so new
-    // turns never overwrite recovery rows written before the drop.
-    this.turnSeq = Math.max(0, Number(startSeq) || 0);
-    this.userCapture = null;
-
-    this.activeResponseDone = null;
-    // Interrupt fence: audio and transcript events of a cancelled
-    // response that were already in flight must not play or commit.
-    this.activeResponseId = null;
-    this.cancelledResponseId = null;
-    this.discardingResponse = false;
-    this.resolveActiveResponseDone = null;
-
-    this.activeAssistant = null;
-    this.pendingToolCalls = 0;
-    this.playbackSources = new Set();
-    this.playHead = 0;
-    this.playing = false;
+    this.sources = new Set();
+    this.playbackEnd = 0;
     this.drainTimer = null;
-    this.playbackHinted = false;
+    this.drainDeadline = 0;
+
+    this.responses = new Map(); // response id -> entry
+    this.active = null; // {id, caption, committed, entry}
+    this.cancelled = new Set();
+    this.toolPending = 0;
+    this.speaking = false;
+    this.awaiting = false;
+    this.awaitTimer = null;
+
+    this.userItems = new Set();
+    this.pendingUserItems = [];
+    this.heldAssistant = [];
   }
 
-  /* ------------------------------------------------------------ setup */
-
-  async start() {
-    this.context = new AudioContext();
-
-    this.mic = new (await this.loadMicCapture())({
-      context: this.context,
-      targetRate: this.sampleRate,
-      lowpassHz: 11000,
-      // The worklet posts a bare ArrayBuffer: wrap it as Int16 (a raw
-      // buffer encodes to an EMPTY base64 string) and batch it into
-      // 50 ms frames instead of hundreds of tiny messages per second.
-      onFrame: (buffer) => this.mic.queueFrames(
-        new Int16Array(buffer),
-        (frame) => this.sendAudioFrame(frame),
-      ),
-      // A dead mic track (call, Siri, route change) never recovers on
-      // its own: treat it as a drop so the reconnect banner appears and
-      // the timer freezes, instead of a silent, still-running session.
-      onTrackEnded: () => this.handleClose(),
-    });
-
-    await this.openSocket();
-
-    await this.mic.start();
-    this.mic.openMic();
-  }
-
-  async loadMicCapture() {
-    const module = await import('./audio-capture.js');
-    return module.MicCapture;
-  }
-
-  openSocket() {
-    const url = `wss://api.x.ai/v1/realtime?model=${
-      encodeURIComponent(this.model)
-    }`;
-
-    this.ws = new WebSocket(url, [`xai-client-secret.${this.token}`]);
+  connect() {
+    const url =
+      `wss://api.x.ai/v1/realtime?model=${encodeURIComponent(this.prep.model)}`;
+    const ws = new WebSocket(url, [`xai-client-secret.${this.prep.token}`]);
+    this.ws = ws;
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      const timeout = setTimeout(() => {
+
+      const failSetup = (error) => {
         if (settled) return;
         settled = true;
-        reject(new Error('The voice connection timed out.'));
-        try { this.ws.close(); } catch {}
-      }, 20000);
-
-      this.ws.onopen = () => {
-        this.sendJson(this.sessionUpdate());
+        clearTimeout(timer);
+        reject(error);
       };
 
-      this.ws.onmessage = (event) => {
-        let message;
+      const timer = setTimeout(() => {
+        failSetup(new Error('Voice setup timed out.'));
+        try { ws.close(); } catch {}
+      }, SETUP_TIMEOUT_MS);
 
+      ws.addEventListener('open', () => {
+        const keyterms = Array.isArray(this.prep.keyterms)
+          ? this.prep.keyterms.slice(0, 100)
+          : [];
+        this.send({
+          type: 'session.update',
+          session: {
+            instructions: this.prep.instructions,
+            voice: this.prep.voice,
+            turn_detection: { type: 'server_vad' },
+            tools: this.prep.tools || [],
+            audio: {
+              input: {
+                format: { type: 'audio/pcm', rate: RATE },
+                transcription: keyterms.length ? { keyterms } : {},
+              },
+              output: { format: { type: 'audio/pcm', rate: RATE } },
+            },
+          },
+        });
+      });
+
+      ws.addEventListener('message', (event) => {
+        let message;
         try {
           message = JSON.parse(event.data);
         } catch {
           return;
         }
 
-        if (!settled && message.type === 'session.updated') {
-          settled = true;
-          clearTimeout(timeout);
-          this.ready = true;
-          resolve();
-          return;
-        }
-
-        if (!settled && message.type === 'error') {
-          settled = true;
-          clearTimeout(timeout);
-          reject(new Error(this.errorText(message)));
-          return;
-        }
-
-        this.handleEvent(message);
-      };
-
-      this.ws.onerror = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        reject(new Error('The voice connection could not be opened.'));
-      };
-
-      this.ws.onclose = (event) => {
         if (!settled) {
-          settled = true;
-          clearTimeout(timeout);
-          reject(new Error(
-            `The voice connection closed during setup (code ${event.code}).`,
-          ));
+          if (message.type === 'session.updated') {
+            settled = true;
+            clearTimeout(timer);
+            this.ready = true;
+            resolve();
+          } else if (message.type === 'error') {
+            failSetup(new Error(message.error?.message || 'Voice setup failed.'));
+            try { ws.close(); } catch {}
+          }
           return;
         }
 
-        this.handleClose(event);
-      };
+        this.handle(message);
+      });
+
+      ws.addEventListener('close', () => {
+        if (!settled) {
+          failSetup(new Error('The voice connection closed during setup.'));
+          return;
+        }
+        this.ready = false;
+        if (!this.closing) {
+          this.closing = true;
+          clearTimeout(this.drainTimer);
+          this.stopPlayback();
+          this.flushAllHeld();
+          this.capture.hold();
+          this.h.onDrop('The voice connection dropped.');
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        if (!settled) failSetup(new Error('The voice connection could not be opened.'));
+      });
     });
   }
 
-  sessionUpdate() {
-    return {
-      type: 'session.update',
-      session: {
-        voice: this.voice,
-        instructions: this.instructions,
-        turn_detection: { type: 'server_vad' },
-        tools: this.tools,
-        audio: {
-          input: {
-            format: {
-              type: 'audio/pcm',
-              rate: this.sampleRate,
-            },
-            transcription: this.keyterms.length
-              ? { keyterms: this.keyterms }
-              : {},
-          },
-          output: {
-            format: {
-              type: 'audio/pcm',
-              rate: this.sampleRate,
-            },
-          },
-        },
-      },
-    };
-  }
-
-  /* ------------------------------------------------------- transport */
-
-  sendJson(object) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(object));
+  /** greet=true asks Rubi to open; a reconnect continues without one. */
+  start({ greet }) {
+    if (greet) {
+      this.send({ type: 'response.create' });
+      this.expectResponse();
+    } else {
+      this.capture.open();
     }
   }
 
-  sendAudioFrame(int16) {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
-
-    this.sendJson({
-      type: 'input_audio_buffer.append',
-      audio: pcm16ToBase64(int16),
-    });
+  /*
+   * After asking for a response, hold the mic until response.created so the
+   * owner's first breath doesn't race Rubi. If none comes within 4 s the mic
+   * reopens anyway.
+   */
+  expectResponse() {
+    this.awaiting = true;
+    clearTimeout(this.awaitTimer);
+    if (!this.bargeIn) this.capture.hold();
+    this.awaitTimer = setTimeout(() => {
+      this.awaiting = false;
+      if (!this.speaking && !this.toolPending && !this.closing) this.capture.open();
+    }, 4000);
   }
 
-  /* ---------------------------------------------------------- events */
+  send(payload) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
-  handleEvent(message) {
-    switch (message.type) {
-      case 'session.updated':
-        break;
+  sendAudio(frame) {
+    if (!this.ready || this.closing) return;
+    this.send({ type: 'input_audio_buffer.append', audio: base64FromInt16(frame) });
+  }
 
-      case 'input_audio_buffer.speech_started':
-        this.onUserPartial('');
-        if (this.bargeIn && this.playing) {
-          this.interrupt();
-        }
-        break;
+  /* --------------------------------------------------------- events */
 
-      case 'input_audio_buffer.speech_stopped':
-        break;
+  handle(message) {
+    const type = message.type;
+    const responseId = message.response_id || message.response?.id || null;
 
-      case 'conversation.item.input_audio_transcription.updated':
-        // Cumulative snapshot — always overwrite, never append.
-        this.userCapture = {
-          item_id: message.item_id,
-          transcript: String(message.transcript || ''),
-        };
-        this.onUserPartial(this.userCapture.transcript);
-        break;
-
-      case 'conversation.item.input_audio_transcription.completed':
-        this.commitUserTurn(message);
-        break;
-
+    switch (type) {
       case 'response.created':
-        this.activeResponseId = message.response?.id || null;
-        this.discardingResponse = false;
-        this.interrupted = false;
-        this.activeResponseDone = new Promise((resolve) => {
-          this.resolveActiveResponseDone = resolve;
-        });
-        this.activeAssistant = {
-          itemId: null,
-          text: '',
-          stoppedEarly: false,
-        };
-        this.holdMicForPlayback();
+        this.onResponseCreated(message.response?.id || null);
         break;
 
       case 'response.output_audio.delta':
-        if (this.isCancelledOutput(message)) break;
-        this.playPcm(message.delta);
+        if (this.isCancelled(responseId)) return;
+        if (message.delta) this.play(message.delta);
         break;
 
       case 'response.output_audio_transcript.delta':
-        if (this.isCancelledOutput(message)) break;
-        if (!this.activeAssistant) {
-          this.activeAssistant = {
-            itemId: message.item_id || null,
-            text: '',
-            stoppedEarly: false,
-          };
-        }
-        this.activeAssistant.text += String(message.delta || '');
-        this.activeAssistant.itemId =
-          this.activeAssistant.itemId || message.item_id || null;
-        this.onAssistantCaption(this.activeAssistant.text);
+        if (this.isCancelled(responseId) || !this.active) return;
+        this.active.caption += message.delta || '';
+        this.h.onAssistantCaption(this.active.caption);
         break;
 
-      case 'response.output_audio_transcript.done':
-        // The interrupted turn was already committed as stopped_early.
-        if (this.isCancelledOutput(message)) break;
-        this.commitAssistantTurn(
-          String(message.transcript || this.activeAssistant?.text || ''),
-        );
-        // Committed: interrupt() / finish() must not commit it again.
-        this.activeAssistant = null;
-        this.onAssistantCaption('');
+      case 'response.output_audio_transcript.done': {
+        if (this.isCancelled(responseId) || !this.active) return;
+        const text = String(message.transcript || this.active.caption || '').trim();
+        this.active.committed = true;
+        this.active.caption = '';
+        this.h.onAssistantCaption('');
+        if (text) this.commitAssistant(text, false);
         break;
+      }
 
       case 'response.function_call_arguments.done':
-        this.handleToolCall(message);
+        this.runTool(message, responseId);
         break;
 
       case 'response.done':
-        if (this.resolveActiveResponseDone) {
-          this.resolveActiveResponseDone();
-          this.resolveActiveResponseDone = null;
-        }
-        this.pollPlaybackDrain();
+        this.onResponseDone(responseId);
         break;
 
-      case 'error':
-        this.onError(this.errorText(message));
+      case 'input_audio_buffer.speech_started':
+        if (this.bargeIn && this.speaking) this.interrupt();
         break;
+
+      case 'input_audio_buffer.committed':
+        if (message.item_id && !this.userItems.has(message.item_id)) {
+          this.pendingUserItems.push(message.item_id);
+        }
+        break;
+
+      case 'conversation.item.input_audio_transcription.updated':
+        // Cumulative snapshot: always replace, never append.
+        this.h.onUserPartial(String(message.transcript || ''));
+        break;
+
+      case 'conversation.item.input_audio_transcription.completed':
+        this.onUserCompleted(message.item_id, message.transcript);
+        break;
+
+      case 'conversation.item.input_audio_transcription.failed':
+        this.releaseUserItem(message.item_id);
+        break;
+
+      case 'error': {
+        const detail = message.error?.message || 'Voice service error';
+        // Cancelling a response that already finished is harmless.
+        if (/cancel/i.test(detail) && /no active|not active|no response|already/i.test(detail)) {
+          return;
+        }
+        this.h.onError(detail);
+        break;
+      }
 
       default:
         break;
     }
   }
 
-  isCancelledOutput(message) {
-    if (message.response_id) {
-      return message.response_id === this.cancelledResponseId;
+  isCancelled(responseId) {
+    return Boolean(responseId && this.cancelled.has(responseId));
+  }
+
+  onResponseCreated(id) {
+    this.awaiting = false;
+    clearTimeout(this.awaitTimer);
+    clearTimeout(this.drainTimer);
+
+    let resolve;
+    const done = new Promise((r) => { resolve = r; });
+    const entry = { done, resolve, finished: false };
+    if (id) this.responses.set(id, entry);
+
+    this.active = { id, caption: '', committed: false, entry };
+    this.setSpeaking(true);
+  }
+
+  onResponseDone(id) {
+    const entry = (id && this.responses.get(id)) || this.active?.entry;
+    if (entry && !entry.finished) {
+      entry.finished = true;
+      entry.resolve();
     }
-    return this.discardingResponse;
+    if (id) this.responses.delete(id);
+
+    if (this.active && (!id || this.active.id === id)) {
+      // A response cut off mid-caption still leaves its words on record.
+      if (!this.active.committed && this.active.caption.trim()) {
+        this.commitAssistant(this.active.caption.trim(), this.isCancelled(id));
+        this.h.onAssistantCaption('');
+      }
+      this.active.committed = true;
+      this.active.caption = '';
+      this.waitForDrain();
+    }
   }
 
-  errorText(message) {
-    const detail = message.error ?? message;
+  onUserCompleted(itemId, transcript) {
+    if (itemId && this.userItems.has(itemId)) return;
+    if (itemId) this.userItems.add(itemId);
 
-    if (typeof detail === 'string') return detail;
-
-    return String(
-      detail?.message ||
-      detail?.error?.message ||
-      'Voice provider error',
-    );
+    this.h.onUserPartial('');
+    const text = String(transcript || '').trim();
+    if (text) this.h.onUserFinal(text);
+    this.releaseUserItem(itemId);
   }
 
-  /* ----------------------------------------------------------- turns */
-
-  commitUserTurn(message) {
-    const itemId = message.item_id;
-    const text = String(message.transcript || '').trim();
-
-    this.userCapture = null;
-    this.onUserPartial('');
-
-    if (!text) return;
-    if (itemId && this.committedItemIds.has(itemId)) return;
-
-    if (itemId) this.committedItemIds.add(itemId);
-
-    this.turnSeq += 1;
-    this.onUserTurn({
-      seq: this.turnSeq,
-      speaker: 'user',
-      text,
-      stopped_early: false,
-    });
+  releaseUserItem(itemId) {
+    this.pendingUserItems = this.pendingUserItems.filter((id) => id !== itemId);
+    this.flushHeldAssistant();
   }
 
-  /* Commits the latest cumulative user snapshot that never reached
-   * `.completed` (Finish tapped or socket dropped mid-sentence). The
-   * item-id guard in commitUserTurn prevents any duplicate. */
-  flushUserCapture() {
-    const pending = this.userCapture;
+  /*
+   * Rubi's caption can finish before the owner's own words are transcribed.
+   * Hold her turn until the owner's earlier turn is on record (at most 3 s),
+   * so the transcript reads in the order it was spoken.
+   */
+  commitAssistant(text, stopped) {
+    if (!this.pendingUserItems.length) {
+      this.h.onAssistantFinal(text, { stopped });
+      return;
+    }
 
-    if (!pending || !String(pending.transcript || '').trim()) return;
-
-    this.commitUserTurn({
-      item_id: pending.item_id,
-      transcript: pending.transcript,
-    });
+    const held = { text, stopped, waitFor: [...this.pendingUserItems] };
+    held.timer = setTimeout(() => {
+      this.heldAssistant = this.heldAssistant.filter((item) => item !== held);
+      this.h.onAssistantFinal(held.text, { stopped: held.stopped });
+    }, TRANSCRIPT_ORDER_WAIT_MS);
+    this.heldAssistant.push(held);
   }
 
-  commitAssistantTurn(text) {
-    const trimmed = String(text || '').trim();
-    const stoppedEarly = Boolean(this.interrupted);
-
-    this.onAssistantCaption('');
-
-    if (!trimmed && !stoppedEarly) return;
-    if (!trimmed) return;
-
-    if (stoppedEarly) this.interrupted = false;
-
-    this.turnSeq += 1;
-    this.onAssistantTurn({
-      seq: this.turnSeq,
-      speaker: 'assistant',
-      text: trimmed,
-      stopped_early: stoppedEarly,
-    });
+  flushHeldAssistant() {
+    for (const held of [...this.heldAssistant]) {
+      if (held.waitFor.some((id) => this.pendingUserItems.includes(id))) continue;
+      clearTimeout(held.timer);
+      this.heldAssistant = this.heldAssistant.filter((item) => item !== held);
+      this.h.onAssistantFinal(held.text, { stopped: held.stopped });
+    }
   }
 
-  /* ---------------------------------------- tool: load_topic_context */
+  flushAllHeld() {
+    for (const held of this.heldAssistant.splice(0)) {
+      clearTimeout(held.timer);
+      this.h.onAssistantFinal(held.text, { stopped: held.stopped });
+    }
+  }
 
-  async handleToolCall(message) {
+  /* ------------------------------------------------------- tool call */
+
+  async runTool(message, responseId) {
+    const entry =
+      (responseId && this.responses.get(responseId)) || this.active?.entry;
+    const activeResponseDone = entry && !entry.finished
+      ? entry.done
+      : Promise.resolve();
+
     let args = {};
-
     try {
       args = JSON.parse(message.arguments || '{}');
     } catch {
       args = {};
     }
 
-    const topic = String(args.topic || '').trim();
-    // The backend types era_id/arc_id as UUIDs: a hallucinated
-    // non-UUID would 422 the whole lookup, so drop it instead.
-    const asUuid = (value) => (UUID_PATTERN.test(String(value || ''))
-      ? String(value)
-      : null);
-    const target = {
-      topic,
-      era_id: asUuid(args.era_id),
-      arc_id: asUuid(args.arc_id),
-    };
-    this.pendingToolCalls += 1;
+    this.toolPending += 1;
+    this.capture.hold();
 
-    // Rule 1: the dossier fetch and the CURRENT response completion are
-    // awaited together BEFORE the continuation response is requested.
-    const dossierPromise = (async () => {
-      const { api } = await import('./api.js');
+    const dossierPromise = Promise.resolve()
+      .then(() => this.h.onToolCall(args))
+      .catch(() => TOOL_FALLBACK);
 
-      if (!topic) {
-        return {
-          dossier_text: (
-            '(No topic phrase was supplied. Continue from the ' +
-            'conversation alone.)'
-          ),
-          recalled_moment_ids: [],
-        };
-      }
+    // Never wait for response.done AFTER sending the output: both are
+    // awaited together, then the continuation is sent.
+    const [dossierText] = await Promise.all([dossierPromise, activeResponseDone]);
 
-      return api('/v1/archive/dossier', {
-        method: 'POST',
-        body: target,
-      });
-    })();
+    this.toolPending -= 1;
+    if (this.closing || !this.ready) return;
 
-    let dossier;
-
-    try {
-      [dossier] = await Promise.all([
-        dossierPromise,
-        this.activeResponseDone || Promise.resolve(),
-      ]);
-    } catch (error) {
-      dossier = {
-        dossier_text: (
-          '(The archive could not be reached. Continue from the ' +
-          'conversation alone and do not invent recorded details.)'
-        ),
-        recalled_moment_ids: [],
-      };
-      this.onError(error.message);
-    }
-
-    // The target goes back with the dossier so a reconnect can rebuild
-    // the context for the topic actually being discussed.
-    this.onToolLoaded(dossier, topic ? target : null);
-
-    this.sendJson({
+    this.send({
       type: 'conversation.item.create',
       item: {
         type: 'function_call_output',
         call_id: message.call_id,
-        output: JSON.stringify({
-          dossier_text: dossier.dossier_text,
-        }),
+        output: String(dossierText || TOOL_FALLBACK),
       },
     });
-
-    // Every tool call of a response awaits the same completion; only the
-    // last output to land requests the single continuation response.
-    this.pendingToolCalls -= 1;
-    if (this.pendingToolCalls === 0) {
-      this.sendJson({ type: 'response.create' });
-    }
+    this.send({ type: 'response.create' });
+    this.expectResponse();
   }
 
   /* -------------------------------------------------------- playback */
 
-  playPcm(base64) {
-    if (!this.context || this.context.state === 'closed') return;
+  play(base64) {
+    const context = this.capture.context;
+    if (!context || context.state === 'closed') return;
 
-    const samples = base64ToPcm16(base64);
+    const pcm = int16FromBase64(base64);
+    if (!pcm.length) return;
 
-    if (!samples.length) return;
-
-    const buffer = this.context.createBuffer(
-      1,
-      samples.length,
-      this.sampleRate,
-    );
+    const buffer = context.createBuffer(1, pcm.length, RATE);
     const channel = buffer.getChannelData(0);
-
-    for (let index = 0; index < samples.length; index += 1) {
-      channel[index] = samples[index] / 32768;
+    for (let index = 0; index < pcm.length; index += 1) {
+      channel[index] = pcm[index] / 32768;
     }
 
-    const source = this.context.createBufferSource();
+    const source = context.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.context.destination);
+    source.connect(context.destination);
 
-    const startAt = Math.max(
-      this.context.currentTime + 0.02,
-      this.playHead,
-    );
-
+    const startAt = Math.max(context.currentTime + 0.015, this.playbackEnd);
     source.start(startAt);
-    this.playHead = startAt + buffer.duration;
-    this.playing = true;
-    this.playbackSources.add(source);
+    this.playbackEnd = startAt + buffer.duration;
+    this.sources.add(source);
 
     source.onended = () => {
-      this.playbackSources.delete(source);
+      this.sources.delete(source);
+      try { source.disconnect(); } catch {}
     };
   }
 
-  holdMicForPlayback() {
-    if (this.bargeIn || !this.mic) return;
-    this.mic.holdMic(false);
+  stopPlayback() {
+    for (const source of this.sources) {
+      try { source.stop(); } catch {}
+      try { source.disconnect(); } catch {}
+    }
+    this.sources.clear();
+    const context = this.capture.context;
+    this.playbackEnd = context ? context.currentTime : 0;
   }
 
-  reopenMic() {
-    if (this.finishing || !this.mic) return;
-    this.mic.openMic();
-  }
-
-  pollPlaybackDrain() {
+  /** response.done is delivery, not playback: reopen the mic once drained. */
+  waitForDrain() {
     clearTimeout(this.drainTimer);
+    const context = this.capture.context;
+    const remainingMs = context
+      ? Math.max(0, (this.playbackEnd - context.currentTime) * 1000)
+      : 0;
+    this.drainDeadline = performance.now() + remainingMs + 1500;
+    this.pollDrain();
+  }
 
-    if (this.finishing || this.closed) return;
+  pollDrain() {
+    if (this.closing) return;
+    if (this.active && !this.active.entry.finished) return;
 
-    const context = this.context;
-    const drained = Boolean(
-      context &&
-      context.state !== 'closed' &&
-      this.playbackSources.size === 0 &&
-      context.currentTime >= this.playHead,
-    );
+    const context = this.capture.context;
+    const drained =
+      (this.sources.size === 0 &&
+        (!context || context.currentTime >= this.playbackEnd)) ||
+      performance.now() > this.drainDeadline;
 
-    if (drained) {
-      this.playing = false;
-      this.playHead = 0;
-      this.reopenMic();
+    if (drained && !this.toolPending) {
+      this.setSpeaking(false);
       return;
     }
 
-    this.drainTimer = setTimeout(
-      () => this.pollPlaybackDrain(),
-      PLAYBACK_DRAIN_POLL_MS,
-    );
+    this.drainTimer = setTimeout(() => this.pollDrain(), DRAIN_POLL_MS);
   }
 
-  /* ------------------------------------------------------- interrupt */
+  setSpeaking(value) {
+    if (this.speaking !== value) {
+      this.speaking = value;
+      this.h.onSpeaking(value);
+    }
 
+    if (value) {
+      if (!this.bargeIn) this.capture.hold();
+    } else if (!this.toolPending && !this.awaiting && !this.closing) {
+      this.capture.open();
+    }
+  }
+
+  setBargeIn(value) {
+    this.bargeIn = Boolean(value);
+    if (this.closing) return;
+    if (this.bargeIn) this.capture.open();
+    else if (this.speaking) this.capture.hold();
+  }
+
+  /** Interrupt Rubi: stop audio now, cancel upstream, reopen the mic. */
   interrupt() {
-    for (const source of this.playbackSources) {
-      try { source.stop(); } catch {}
-    }
-    this.playbackSources.clear();
-    this.playing = false;
-    this.playHead = this.context?.currentTime || 0;
-
-    // Flag BEFORE committing so the truncated turn is recorded as
-    // stopped_early (Trap 3) instead of a complete assistant turn.
-    this.interrupted = true;
-    this.cancelledResponseId = this.activeResponseId;
-    this.discardingResponse = true;
-
-    if (this.activeAssistant && this.activeAssistant.text.trim()) {
-      this.commitAssistantTurn(this.activeAssistant.text);
-      this.activeAssistant = null;
-    }
-
-    this.sendJson({ type: 'response.cancel' });
-    this.reopenMic();
-  }
-
-  setBargeIn(enabled) {
-    this.bargeIn = Boolean(enabled);
-
-    if (this.bargeIn) {
-      this.reopenMic();
-    } else if (this.playing) {
-      this.holdMicForPlayback();
-    }
-  }
-
-  /* --------------------------------------------------------- finish */
-
-  async finish() {
-    this.finishing = true;
+    const response = this.active;
+    this.stopPlayback();
     clearTimeout(this.drainTimer);
 
-    this.mic?.holdMic(true);
+    if (response) {
+      if (!response.entry.finished) this.send({ type: 'response.cancel' });
+      if (response.id) this.cancelled.add(response.id);
 
-    this.flushUserCapture();
+      if (!response.committed) {
+        const text = response.caption.trim();
+        response.committed = true;
+        response.caption = '';
+        this.h.onAssistantCaption('');
+        if (text) this.commitAssistant(text, true);
+      } else if (this.heldAssistant.length) {
+        // Her caption finished before the audio did and is still waiting
+        // for the owner's turn to land: mark that held turn instead.
+        this.heldAssistant[this.heldAssistant.length - 1].stopped = true;
+      } else {
+        // Her caption finished before the audio did: the last assistant
+        // turn on record was still cut off.
+        this.h.onAssistantStopped();
+      }
 
-    // The session is ending mid-response: mark the truncated turn as
-    // stopped_early before committing it.
-    this.interrupted = true;
-
-    if (this.activeAssistant?.text.trim()) {
-      this.commitAssistantTurn(this.activeAssistant.text);
-      this.activeAssistant = null;
+      // A cancelled response may never send response.done.
+      if (!response.entry.finished) {
+        response.entry.finished = true;
+        response.entry.resolve();
+      }
     }
 
-    for (const source of this.playbackSources) {
-      try { source.stop(); } catch {}
-    }
-    this.playbackSources.clear();
-    this.playing = false;
-
-    this.sendJson({ type: 'response.cancel' });
-
-    this.closed = true;
-
-    if (this.ws) {
-      try { this.ws.close(); } catch {}
-    }
-
-    this.mic?.close();
-
-    if (this.context && this.context.state !== 'closed') {
-      this.context.close().catch(() => {});
-    }
+    this.setSpeaking(false);
   }
 
-  handleClose() {
-    if (this.finishing || this.closed) return;
-
-    this.closed = true;
+  close() {
+    this.closing = true;
+    this.ready = false;
     clearTimeout(this.drainTimer);
-    this.mic?.holdMic(true);
-
-    this.flushUserCapture();
-
-    this.onDrop();
+    clearTimeout(this.awaitTimer);
+    this.flushAllHeld();
+    this.stopPlayback();
+    try { this.ws?.close(); } catch {}
   }
 }
