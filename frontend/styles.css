@@ -1116,18 +1116,6 @@ h1 {
   width: 100%;
 }
 
-.macro-card:first-child {
-  grid-column: 1 / -1;
-  flex-direction: row;
-  align-items: center;
-  min-height: 92px;
-}
-
-.macro-card:first-child .macro-copy {
-  flex: 1;
-  min-width: 0;
-}
-
 .macro-medallion {
   display: inline-flex;
   align-items: center;

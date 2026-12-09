@@ -195,7 +195,10 @@ async def uncommitted_sessions() -> list[dict]:
                 "id,status,summary,transcript,started_at,ended_at,"
                 "topic_directive"
             ),
-            "status": "in.(saved,extracted)",
+            # Only truly-unfiled sessions: an extracted session's memories
+            # are already in moment_index, so they reach the dossier through
+            # DEEP MATCHES, not as a duplicate "not yet filed" note.
+            "status": "eq.saved",
             "order": "started_at.desc",
             "limit": "4",
         },

@@ -132,6 +132,35 @@ def test_uncommitted_notes_skip_greeting_turns():
     assert greeting not in notes
 
 
+def test_uncommitted_notes_exclude_extracted_sessions():
+    # An extracted session's memories are already moments (DEEP MATCHES),
+    # so it must not also surface as a "RECENT (not yet filed)" note.
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).isoformat()
+    extracted = {
+        "status": "extracted",
+        "summary": "No autobiographical details were added in this session.",
+        "started_at": now,
+        "transcript": [],
+    }
+    saved = {
+        "status": "saved",
+        "summary": "A genuinely unfiled note about a street sweeper.",
+        "started_at": now,
+        "transcript": [],
+    }
+    dossier, _ = build_dossier(
+        topic="anything",
+        eras=make_eras(10),
+        arcs=make_arcs(15),
+        matches=[],
+        uncommitted_sessions=[extracted, saved],
+    )
+    assert "No autobiographical details" not in dossier
+    assert "street sweeper" in dossier
+
+
 def test_tokenizer_strips_stopwords_and_short_tokens():
     tokens = tokenize("The Wantirna house and my old Chirnside Park mates!")
     assert "the" not in tokens

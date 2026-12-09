@@ -2154,6 +2154,19 @@ const app = Vue.createApp({
       }, 6000);
     },
 
+    matchByTitle(list, title) {
+      // Match a title Rubi copied out of LIFE SPINE: exact first, then a
+      // forgiving prefix/substring pass (mirrors the backend resolver).
+      const wanted = String(title || '').trim().toLowerCase();
+      if (!wanted || !Array.isArray(list)) return null;
+      const norm = (row) => String(row.title || '').trim().toLowerCase();
+      return (
+        list.find((row) => norm(row) === wanted) ||
+        list.find((row) => norm(row) && (norm(row).startsWith(wanted) || norm(row).includes(wanted))) ||
+        null
+      );
+    },
+
     async loadTopicContext(args = {}) {
       const capture = this.capture;
       if (!capture) return '';
@@ -2161,8 +2174,16 @@ const app = Vue.createApp({
       const topic = String(
         args.topic || capture.topic_directive || this.sessionTitle(capture),
       ).trim();
-      const eraId = isUuid(args.era_id) ? args.era_id : null;
-      const arcId = isUuid(args.arc_id) ? args.arc_id : null;
+      // Rubi can only name an era/arc by its LIFE SPINE title (the tool
+      // schema exposes era_title/arc_title, never UUIDs), so resolve those
+      // against the taxonomy already loaded here into the ids the archive
+      // search boosts on. Fall back to any id/target the launch carried.
+      const eraMatch = this.matchByTitle(this.eras, args.era_title);
+      const arcMatch = this.matchByTitle(this.arcs, args.arc_title);
+      const eraId = isUuid(args.era_id) ? args.era_id
+        : (eraMatch ? eraMatch.id : (capture.last_topic?.era_id || null));
+      const arcId = isUuid(args.arc_id) ? args.arc_id
+        : (arcMatch ? arcMatch.id : (capture.last_topic?.arc_id || null));
 
       capture.statusKind = 'thinking';
       capture.status = 'Rubi is checking your archive…';
