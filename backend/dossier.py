@@ -240,9 +240,10 @@ def _glossary_hints(topic: str, tokens: list[str]) -> str:
 
 
 def _uncommitted_notes(sessions: list[dict]) -> list[str]:
-    """Up to 2 uncommitted (saved/extracted) sessions from the last 14
-    days: summary, or the 2 longest substantive user turns — never the
-    first 2 greeting turns."""
+    """Up to 2 unfiled (saved, not yet extracted) sessions from the last
+    14 days: summary, or the 2 longest substantive user turns — never the
+    first 2 greeting turns. Extracted sessions are excluded: their memories
+    are already moments and reach the dossier through DEEP MATCHES."""
     cutoff = datetime.now(timezone.utc) - timedelta(
         days=UNCOMMITTED_WINDOW_DAYS
     )
@@ -263,7 +264,7 @@ def _uncommitted_notes(sessions: list[dict]) -> list[str]:
 
     recent = [
         row for row in sessions
-        if row.get("status") in ("saved", "extracted")
+        if row.get("status") == "saved"
         and started_at(row) >= cutoff
     ]
     recent.sort(key=started_at, reverse=True)

@@ -133,7 +133,7 @@ export class GrokLive {
           session: {
             instructions: this.prep.instructions,
             voice: this.prep.voice,
-            turn_detection: { type: 'server_vad' },
+            turn_detection: { type: 'server_vad', silence_duration_ms: 700 },
             tools: this.prep.tools || [],
             audio: {
               input: {
