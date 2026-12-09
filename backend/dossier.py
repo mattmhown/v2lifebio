@@ -303,17 +303,24 @@ def build_dossier(
     arcs: list[dict],
     matches: list[dict],
     uncommitted_sessions: list[dict] | None = None,
+    include_spine: bool = True,
 ) -> tuple[str, list[str]]:
     """Pack the fixed-budget dossier.
 
     Returns (dossier_text, recalled_moment_ids). Every tier stops as soon
     as the next item would exceed its cap; Tier 2 overflow spills into
     Tier 3. Total output can never exceed 7,200 chars.
+
+    include_spine=False omits Tier 1 for the mid-call load_topic_context
+    tool, whose caller already has the life spine in its instructions
+    (plan 4.2 Path B: the tool returns Tiers 2-4).
     """
     tokens = tokenize(topic)
     recalled: list[str] = []
 
-    sections: list[str] = [build_life_spine(eras, arcs)]
+    sections: list[str] = []
+    if include_spine:
+        sections.append(build_life_spine(eras, arcs))
 
     tier2 = _Tier(TIER2_CAP, header="DEEP MATCHES:")
     tier3 = _Tier(
@@ -324,6 +331,12 @@ def build_dossier(
 
     for match in matches:
         if match.get("id") in recalled:
+            continue
+        # Tier 2 holds the top-ranked RUN of matches: once one does not
+        # fit, every lower-ranked match spills to Tier 3 as well, so a
+        # weaker match can never take a stronger one's place.
+        if tier2_overflow:
+            tier2_overflow.append(match)
             continue
         block = _moment_block(match)
         if tier2.try_add(block):
@@ -353,7 +366,9 @@ def build_dossier(
     if hints:
         tier4.try_add("HINTS: " + hints)
     for note in _uncommitted_notes(uncommitted_sessions or []):
-        if not tier4.try_add(note):
+        # RECENT: told in a session that is not yet filed, so Rubi does
+        # not ask him to tell it again (see the system prompt).
+        if not tier4.try_add("RECENT (not yet filed): " + note):
             break
     if tier4.parts:
         sections.append(tier4.text())
@@ -361,6 +376,58 @@ def build_dossier(
     dossier = "\n\n".join(section for section in sections if section)
     # Hard ceiling (never an AssertionError -> HTTP 500 mid-call).
     return dossier[:TOTAL_CAP], recalled
+
+
+# Spoken first questions for the suggestion cards, by core-arc slug. Rubi
+# gets these (plus a third-person "about"), never the lobby's UI copy:
+# each is one single-barrelled question she can ask out loud as it stands.
+ARC_ASKS_IN_ERA = {
+    "family": "Who was living under the same roof as you {when}?",
+    "friendships": "Who were your mates {when}?",
+    "relationships": "Was there anyone special in your life {when}?",
+    "career": "What filled your weekdays {when}?",
+    "beliefs": "What mattered most to you {when}?",
+    "health": "How was your health {when}?",
+}
+ARC_ASKS = {
+    "family": "Who in your family do you find yourself thinking about most?",
+    "friendships": "Who's the friend you've known the longest?",
+    "relationships": "Who was the first person you were properly serious "
+                     "about?",
+    "career": "What was the first job you were ever paid for?",
+    "beliefs": "When did you first notice yourself seeing things "
+               "differently from the people around you?",
+    "health": "When did your health first really get in the way of "
+              "something?",
+}
+MOMENT_ASK = "When you go back to that one, what's the first thing you see?"
+CONTINUE_ASK = "Where does the story pick up from last time?"
+ERA_STARTED_ASK = (
+    "What's something from those years that still comes back to you?"
+)
+
+
+def _era_when(era: dict | None) -> str:
+    """A spoken time phrase for an era: an age, which is how memory is
+    filed, rather than a span of calendar years."""
+    start = (era or {}).get("start_year")
+    if not start:
+        return "back then"
+    age = start - settings.owner_birth_year
+    if age <= 0:
+        return "when you were small"
+    return f"when you were about {age}"
+
+
+def _arc_ask(arc: dict, era: dict | None = None) -> str:
+    slug = arc.get("slug") or ""
+    title = normalise_space(arc.get("title", ""))
+    if era is not None:
+        template = ARC_ASKS_IN_ERA.get(
+            slug, f"What was going on with {title} {{when}}?"
+        )
+        return template.format(when=_era_when(era))
+    return ARC_ASKS.get(slug, f"Where does {title} begin for you?")
 
 
 def build_suggested_topics(bootstrap: dict) -> list[dict]:
@@ -385,13 +452,23 @@ def build_suggested_topics(bootstrap: dict) -> list[dict]:
     }
     thin_stubs: list[dict] = bootstrap.get("thin_stubs", [])
     recent_sessions: list[dict] = bootstrap.get("recent_sessions", [])
+    momentum: dict = bootstrap.get("recent_momentum") or {}
     era_by_id = {era["id"]: era for era in eras}
     arc_by_id = {arc["id"]: arc for arc in arcs}
 
     cards: list[dict] = []
     seen: set[tuple] = set()
 
-    def add(kind: str, title: str, prompt: str, **target) -> None:
+    def add(
+        kind: str,
+        title: str,
+        prompt: str,
+        about: str,
+        ask: str,
+        **target,
+    ) -> None:
+        # title / prompt are lobby copy, addressed to the owner; about /
+        # ask are for Rubi (prompts._suggestion_lines), in third person.
         key = (target.get("era_id"), target.get("arc_id"),
                target.get("moment_id"))
         if key in seen or not title:
@@ -401,32 +478,40 @@ def build_suggested_topics(bootstrap: dict) -> list[dict]:
             "kind": kind,
             "title": title,
             "prompt": prompt,
+            "about": about,
+            "ask": ask,
             **target,
         })
+
+    def era_span(era: dict) -> str:
+        if era.get("start_year") and era.get("end_year"):
+            return f" ({era['start_year']}–{era['end_year']})"
+        if era.get("start_year"):
+            return f" ({era['start_year']}–present)"
+        return ""
 
     # 1. Unexplored Era (chronological): pending with 0 moments.
     for era in eras:
         if era.get("baseline_status") == "pending" \
                 and not era.get("moment_count"):
-            span = (
-                f" ({era['start_year']}–{era['end_year']})"
-                if era.get("start_year") and era.get("end_year")
-                else ""
-            )
             add(
                 "era",
-                f"Sketch {era['title']}{span}",
+                f"Sketch {era['title']}{era_span(era)}",
                 "Open a fresh session into a life chapter with nothing "
                 "recorded yet.",
+                f"{era['title']}{era_span(era)}, a chapter of his life "
+                "with no memories recorded yet",
+                f"Where were you living {_era_when(era)}?",
                 era_id=era["id"],
             )
             break
 
-    # 2. 2D Era x Arc blind spot: active era missing a whole core arc.
+    # 2. 2D Era x Arc blind spot: a baselined OR active era missing a
+    #    whole core arc. A seeded era that is already baselined but holds
+    #    no moments is the commonest blind spot of all on a fresh archive,
+    #    so moment_count is deliberately not required here (plan 4.1.2).
     for era in eras:
         if era.get("baseline_status") not in ("pending", "baselined"):
-            continue
-        if not era.get("moment_count"):
             continue
         for arc in core_arcs:
             if not matrix.get((era["id"], arc["id"])):
@@ -434,7 +519,10 @@ def build_suggested_topics(bootstrap: dict) -> list[dict]:
                     "era_arc",
                     f"Explore {arc['title']} during {era['title']}",
                     "Fill a blind spot where a whole storyline is "
-                    "missing from an active chapter.",
+                    "missing from a chapter of your life.",
+                    f"{arc['title']} during {era['title']}{era_span(era)}, "
+                    "a storyline with nothing recorded in that chapter yet",
+                    _arc_ask(arc, era),
                     era_id=era["id"],
                     arc_id=arc["id"],
                 )
@@ -453,6 +541,9 @@ def build_suggested_topics(bootstrap: dict) -> list[dict]:
             f"Flesh out: {stub['title']}",
             "A recorded memory is still a stub — expand it with the "
             "scene around it.",
+            f"the recorded memory \"{stub['title']}\", still only a few "
+            "lines long",
+            MOMENT_ASK,
             moment_id=stub["id"],
         )
 
@@ -469,39 +560,107 @@ def build_suggested_topics(bootstrap: dict) -> list[dict]:
             "arc",
             f"Explore {lightest['title']}",
             "The quietest storyline in the archive so far.",
+            f"{lightest['title']}, the quietest storyline in his record "
+            "so far",
+            _arc_ask(lightest),
             arc_id=lightest["id"],
         )
 
-    # 5. Recent momentum: most recent session's focus target.
-    for session in sorted(
-        recent_sessions,
-        key=lambda row: str(row.get("ended_at") or ""),
-        reverse=True,
-    ):
-        if session.get("status") != "committed":
+    # 5. Recent momentum: the era/arc the last committed session actually
+    #    produced moments in (get_bootstrap_payload().recent_momentum).
+    #    An open-ended session has no focus_* target but still leaves
+    #    momentum behind, so the moment links are the honest source; the
+    #    session's own focus is only the fallback.
+    momentum_era_id = momentum.get("era_id")
+    momentum_arc_id = momentum.get("arc_id")
+
+    if not (momentum_era_id or momentum_arc_id):
+        for session in sorted(
+            recent_sessions,
+            key=lambda row: str(row.get("ended_at") or ""),
+            reverse=True,
+        ):
+            if session.get("status") != "committed":
+                continue
+            momentum_era_id = session.get("focus_era_id")
+            momentum_arc_id = session.get("focus_arc_id")
+            break
+
+    era = era_by_id.get(momentum_era_id)
+    arc = arc_by_id.get(momentum_arc_id)
+
+    if arc:
+        label = f"{arc['title']} in {era['title']}" if era else arc["title"]
+        add(
+            "continue",
+            f"Continue: {label}",
+            "Pick up the storyline from the last committed session.",
+            f"{label}, where his last session left off",
+            CONTINUE_ASK,
+            era_id=era["id"] if era else None,
+            arc_id=arc["id"],
+        )
+    elif era:
+        add(
+            "continue",
+            f"Continue: {era['title']}",
+            "Pick up the chapter from the last committed session.",
+            f"{era['title']}, where his last session left off",
+            CONTINUE_ASK,
+            era_id=era["id"],
+        )
+
+    # Top up to at least 4 cards (plan 4.1: "return the top 4-5"). The
+    # first two rules only ever fire once each, so a fresh archive would
+    # otherwise show two; walk the remaining blind spots and chapters in
+    # the same deterministic order.
+    for era in eras:
+        if len(cards) >= 4:
+            break
+        if era.get("baseline_status") == "skipped":
             continue
-        era = era_by_id.get(session.get("focus_era_id"))
-        arc = arc_by_id.get(session.get("focus_arc_id"))
-        if arc:
-            label = (
-                f"{arc['title']} in {era['title']}"
-                if era else arc["title"]
-            )
+        for arc in core_arcs:
+            if len(cards) >= 4:
+                break
+            if not matrix.get((era["id"], arc["id"])):
+                add(
+                    "era_arc",
+                    f"Explore {arc['title']} during {era['title']}",
+                    "Fill a blind spot where a whole storyline is "
+                    "missing from a chapter of your life.",
+                    f"{arc['title']} during {era['title']}{era_span(era)}, "
+                    "a storyline with nothing recorded in that chapter yet",
+                    _arc_ask(arc, era),
+                    era_id=era["id"],
+                    arc_id=arc["id"],
+                )
+
+    for era in eras:
+        if len(cards) >= 4:
+            break
+        if era.get("baseline_status") == "skipped":
+            continue
+        if era.get("moment_count"):
             add(
-                "continue",
-                f"Continue: {label}",
-                "Pick up the storyline from the last committed session.",
-                era_id=session.get("focus_era_id"),
-                arc_id=session.get("focus_arc_id"),
+                "era",
+                f"Add to {era['title']}{era_span(era)}",
+                "Another pass over a chapter that is already started.",
+                f"{era['title']}{era_span(era)}, a chapter already "
+                "started",
+                ERA_STARTED_ASK,
+                era_id=era["id"],
             )
-        elif era:
+        else:
             add(
-                "continue",
-                f"Continue: {era['title']}",
-                "Pick up the chapter from the last committed session.",
-                era_id=session.get("focus_era_id"),
+                "era",
+                f"Sketch {era['title']}{era_span(era)}",
+                "Open a fresh session into a life chapter with nothing "
+                "recorded yet.",
+                f"{era['title']}{era_span(era)}, a chapter of his life "
+                "with no memories recorded yet",
+                f"Where were you living {_era_when(era)}?",
+                era_id=era["id"],
             )
-        break
 
     return cards[:5]
 

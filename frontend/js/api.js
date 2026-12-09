@@ -1,40 +1,39 @@
-/* Life Bio v2 — API transport + delta IndexedDB recovery.
+/*
+ * api() fetch wrapper + delta IndexedDB recovery store (plan 6.2 rule 2).
  *
- * All private data flows through api.php (cURL proxy -> FastAPI).
- * Voice tokens never pass through here: live and record drivers receive
- * short-lived tokens from prepare-live / prepare-record and speak
- * directly to api.x.ai / streaming.assemblyai.com.
+ * The API wrapper is v1's, unchanged except that every call carries the
+ * access token from the app's own URL (?token=), which api.php checks.
  *
- * IndexedDB stores (database `life-bio-v2`):
- *   session_meta  — one row keyed by session_id, written once at prepare
- *                   and updated on recalled_moment_ids / timer checkpoints.
- *                   Never stores ephemeral tokens or live preparation data.
- *   session_turns — one row per FINALISED turn, keyed [session_id, seq].
+ * Recovery replaces v1's single "full snapshot per turn" record with two
+ * small object stores:
+ *   session_meta  — written once at session start; updated only when the
+ *                   recalled moment ids or the timer checkpoint change.
+ *                   Never holds voice tokens or prepared session secrets.
+ *   session_turns — one small {session_id, seq, at, speaker, text,
+ *                   stopped_early} row appended per finalised turn. seq is
+ *                   the turn's reserved place in the conversation, so the
+ *                   recovered transcript is in speaking order; `at` is when
+ *                   it was spoken, which dates a recovered session.
  */
 
-const API_ENDPOINT = './api.php';
+export const API_ENDPOINT = './api.php';
 
-/* ------------------------------------------------------- access token
- * The app is opened as https://SITE/?token=ACCESS_TOKEN and the token stays
- * in the URL, so the Home Screen icon keeps it. Every api.php call carries
- * it as ?token=; api.php refuses anything that does not match.
- */
-export const ACCESS_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
-export const ACCESS_DENIED_EVENT = 'life-bio:access-denied';
-
-export const clone = (value) => JSON.parse(JSON.stringify(value));
+export const ACCESS_TOKEN = new URLSearchParams(
+  window.location.search,
+).get('token') || '';
 
 export async function api(path, options = {}) {
   const method = options.method || 'GET';
   const response = await fetch(
-    `${API_ENDPOINT}?token=${encodeURIComponent(ACCESS_TOKEN)}&path=${encodeURIComponent(path)}`,
+    `${API_ENDPOINT}?token=${encodeURIComponent(ACCESS_TOKEN)}` +
+      `&path=${encodeURIComponent(path)}`,
     {
       method,
       cache: 'no-store',
       signal: options.signal,
-      headers: {
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      },
+      headers: options.body
+        ? { 'Content-Type': 'application/json' }
+        : undefined,
       body: options.body
         ? JSON.stringify(options.body)
         : undefined,
@@ -51,198 +50,159 @@ export async function api(path, options = {}) {
   }
 
   if (!response.ok) {
-    if (
-      response.status === 403 &&
-      data && typeof data === 'object' && data.code === 'ACCESS_DENIED'
-    ) {
-      window.dispatchEvent(new CustomEvent(ACCESS_DENIED_EVENT));
-
-      const denied = new Error('Invalid or missing access token');
-      denied.accessDenied = true;
-      throw denied;
-    }
-
     const detail = data &&
       typeof data === 'object' &&
       'detail' in data
       ? data.detail
       : `Request failed with HTTP ${response.status}`;
 
-    throw new Error(
+    const error = new Error(
       typeof detail === 'string'
         ? detail
         : JSON.stringify(detail),
     );
+    error.status = response.status;
+    error.code = data && typeof data === 'object' ? data.code || '' : '';
+    throw error;
   }
 
   return data;
 }
 
-const DB_NAME = 'life-bio-v2';
-const DB_VERSION = 1;
-const META_STORE = 'session_meta';
-const TURNS_STORE = 'session_turns';
-
-let dbPromise = null;
-
-function openDb() {
-  if (dbPromise) return dbPromise;
-
-  dbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onupgradeneeded = () => {
-      const database = request.result;
-
-      if (!database.objectStoreNames.contains(META_STORE)) {
-        database.createObjectStore(META_STORE, {
-          keyPath: 'session_id',
-        });
-      }
-
-      if (!database.objectStoreNames.contains(TURNS_STORE)) {
-        database.createObjectStore(TURNS_STORE, {
-          keyPath: ['session_id', 'seq'],
-        });
-      }
-    };
-
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-
-  return dbPromise;
-}
-
-function requestToPromise(request) {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function withStore(name, mode, callback) {
-  const database = await openDb();
-
-  return new Promise((resolve, reject) => {
-    const tx = database.transaction(name, mode);
-    let result;
-
-    try {
-      result = callback(tx.objectStore(name));
-    } catch (error) {
-      reject(error);
-      return;
-    }
-
-    tx.oncomplete = () => {
-      Promise.resolve(result).then(resolve, reject);
-    };
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB aborted'));
-  });
-}
-
-/* ---------------------------------------------------------------- meta */
-
-export async function saveSessionMeta(meta) {
-  return withStore(META_STORE, 'readwrite', (store) => {
-    store.put(clone(meta));
-  });
-}
-
-export async function patchSessionMeta(sessionId, fields) {
-  const database = await openDb();
-  const tx = database.transaction(META_STORE, 'readwrite');
-  const store = tx.objectStore(META_STORE);
-  const existing = await new Promise((resolve, reject) => {
-    const request = store.get(sessionId);
-    request.onsuccess = () => resolve(request.result || null);
-    request.onerror = () => reject(request.error);
-  });
-
-  store.put(
-    clone({ ...(existing || {}), ...fields, session_id: sessionId }),
-  );
-
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-/* --------------------------------------------------------------- turns */
-
-export async function appendTurnRecord(
-  sessionId,
-  seq,
-  { speaker, text, stopped_early = false },
-) {
-  return withStore(TURNS_STORE, 'readwrite', (store) => {
-    store.put(clone({ session_id: sessionId, seq, speaker, text, stopped_early }));
-  });
-}
-
 /* ------------------------------------------------------------ recovery */
 
-export async function loadRecovery() {
-  try {
-    const meta = await withStore(META_STORE, 'readonly', (store) =>
-      requestToPromise(store.getAll()),
-    );
-    const turns = await withStore(TURNS_STORE, 'readonly', (store) =>
-      requestToPromise(store.getAll()),
-    );
+const DB_NAME = 'life-bio';
+const DB_VERSION = 2;
+const META = 'session_meta';
+const TURNS = 'session_turns';
 
-    if (!meta || !meta.length) return null;
-
-    const sorted = meta
-      .slice()
-      .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
-    const active = sorted[0];
-    const activeTurns = (turns || [])
-      .filter((turn) => turn.session_id === active.session_id)
-      .sort((a, b) => a.seq - b.seq);
-
-    return { meta: active, turns: activeTurns };
-  } catch {
-    return null;
-  }
-}
-
-export async function clearRecovery(sessionId) {
-  const database = await openDb();
-
-  const remove = (name, keyFn) => new Promise((resolve, reject) => {
-    const tx = database.transaction(name, 'readwrite');
-    const store = tx.objectStore(name);
-    const cursorRequest = store.openCursor();
-
-    cursorRequest.onsuccess = () => {
-      const cursor = cursorRequest.result;
-
-      if (!cursor) return;
-
-      if (keyFn(cursor.key) === sessionId) {
-        cursor.delete();
-      }
-
-      cursor.continue();
-    };
-
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
+function requestResult(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
   });
-
-  await remove(META_STORE, (key) => key);
-  await remove(TURNS_STORE, (key) => key[0]);
 }
 
-export function recoveryIsMeaningful(recovery) {
-  if (!recovery?.meta) return false;
-
-  return (recovery.turns || []).some(
-    (turn) => turn.speaker === 'user' &&
-      String(turn.text || '').trim(),
-  );
+function txDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
 }
+
+// Plain data only: Vue proxies cannot be structured-cloned.
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+export const recoveryStore = {
+  promise: null,
+
+  open() {
+    if (this.promise) return this.promise;
+
+    this.promise = new Promise((resolve, reject) => {
+      // Same database name as v1, one version up, so the upgrade adds the
+      // v2 stores on a phone that already ran v1.
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+      request.onupgradeneeded = () => {
+        const database = request.result;
+
+        if (!database.objectStoreNames.contains(META)) {
+          database.createObjectStore(META, { keyPath: 'session_id' });
+        }
+
+        if (!database.objectStoreNames.contains(TURNS)) {
+          database.createObjectStore(TURNS, {
+            keyPath: ['session_id', 'seq'],
+          });
+        }
+      };
+
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+
+    return this.promise;
+  },
+
+  /** Written once when a session starts. */
+  async startSession(meta) {
+    const database = await this.open();
+    const tx = database.transaction([META, TURNS], 'readwrite');
+    tx.objectStore(META).put(plain(meta));
+    tx.objectStore(TURNS).delete(
+      IDBKeyRange.bound([meta.session_id, -Infinity], [meta.session_id, Infinity]),
+    );
+    return txDone(tx);
+  },
+
+  /** Only for recalled_moment_ids or the remaining-time checkpoint. */
+  async updateMeta(sessionId, patch) {
+    const database = await this.open();
+    const tx = database.transaction(META, 'readwrite');
+    const store = tx.objectStore(META);
+    const changes = plain(patch);
+    // Read-modify-write inside the request callback: no await may sit
+    // between the two, or Safari can auto-commit the transaction.
+    store.get(sessionId).onsuccess = (event) => {
+      const current = event.target.result;
+      if (current) store.put({ ...current, ...changes });
+    };
+    return txDone(tx);
+  },
+
+  async appendTurn(sessionId, turn) {
+    const database = await this.open();
+    const tx = database.transaction(TURNS, 'readwrite');
+    tx.objectStore(TURNS).put(plain({
+      session_id: sessionId,
+      seq: turn.seq,
+      at: turn.at || new Date().toISOString(),
+      speaker: turn.speaker,
+      text: turn.text,
+      stopped_early: Boolean(turn.stopped_early),
+    }));
+    return txDone(tx);
+  },
+
+  async markStopped(sessionId, seq) {
+    const database = await this.open();
+    const tx = database.transaction(TURNS, 'readwrite');
+    const store = tx.objectStore(TURNS);
+    store.get([sessionId, seq]).onsuccess = (event) => {
+      const row = event.target.result;
+      if (row) store.put({ ...row, stopped_early: true });
+    };
+    return txDone(tx);
+  },
+
+  /** The most recent unsaved session: {meta, turns} or null. */
+  async load() {
+    const database = await this.open();
+    const tx = database.transaction([META, TURNS], 'readonly');
+    const [metas, allTurns] = await Promise.all([
+      requestResult(tx.objectStore(META).getAll()),
+      requestResult(tx.objectStore(TURNS).getAll()),
+    ]);
+
+    if (!metas.length) return null;
+
+    metas.sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)));
+    const meta = metas[0];
+    const turns = allTurns
+      .filter((turn) => turn.session_id === meta.session_id)
+      .sort((a, b) => a.seq - b.seq);
+    return { meta, turns };
+  },
+
+  async clear(sessionId) {
+    const database = await this.open();
+    const tx = database.transaction([META, TURNS], 'readwrite');
+    tx.objectStore(META).delete(sessionId);
+    tx.objectStore(TURNS).delete(
+      IDBKeyRange.bound([sessionId, -Infinity], [sessionId, Infinity]),
+    );
+    return txDone(tx);
+  },
+};

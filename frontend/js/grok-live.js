@@ -1,694 +1,623 @@
-/* Life Bio v2 — Grok Voice 3.0 realtime Live driver.
+/*
+ * Grok Voice realtime driver for Live mode (plan 6.2 rules 3-6).
  *
- * Browser -> wss://api.x.ai/v1/realtime directly. Audio and the
- * ephemeral client secret never touch api.php or FastAPI.
+ * - Direct browser WebSocket with the server-minted ephemeral secret
+ *   (subprotocol xai-client-secret.<token>); no audio touches the Droplet.
+ * - Deadlock-free tool continuation: the dossier fetch and the active
+ *   response's response.done are awaited together, then
+ *   function_call_output + response.create are sent.
+ * - Input transcripts are cumulative snapshots (.updated replaces the
+ *   partial); user turns commit on .completed, deduplicated by item_id.
+ * - Turns are recorded in the order they were SPOKEN, not the order their
+ *   transcripts arrive: a slot is reserved through onTurnBegin the moment
+ *   speech starts (or a response is created), and the final carries it.
+ * - The glossary's key terms are sent with the input transcription config
+ *   so Australian proper nouns are heard correctly (ADR-08).
+ * - Safe half-duplex by default: one mic rule (updateMic) holds the owner's
+ *   frames while Rubi has the floor (v1's holdMicrophone). Interrupt stops
+ *   every scheduled buffer, sends response.cancel and marks the turn
+ *   stopped early. The optional headphones mode keeps the mic open and
+ *   cancels playback on input_audio_buffer.speech_started.
+ * - Finish drains first: Rubi stops, the input buffer is committed so the
+ *   owner's last words are endpointed rather than left to voice detection,
+ *   and their transcript gets a bounded wait before the socket closes.
+ * - An unexpected close is reported as a drop so the app can freeze the
+ *   timer and offer Reconnect & Continue or Finish & Save Now.
  *
- * Wire notes (Phase 0-validated shapes, from the harness):
- *   - subprotocol `xai-client-secret.<token>`, ?model= in the URL
- *   - session.update carries voice / instructions / tools /
- *     turn_detection {type:'server_vad'} / audio formats
- *   - input audio is JSON base64 `input_audio_buffer.append`
- *   - output audio arrives as base64 PCM16 @ 24 kHz deltas
- *
- * Mandatory rules implemented here:
- *   1. Deadlock-free tool continuation: `load_topic_context` awaits
- *      Promise.all([dossier, activeResponseDone]) BEFORE sending
- *      function_call_output + response.create — never wait for
- *      response.done after the output is sent.
- *   2. Cumulative input transcripts: `.updated` snapshots overwrite
- *      the partial; user turns commit once on `.completed`, deduped
- *      by item_id. Assistant captions commit on
- *      response.output_audio_transcript.done.
- *   3. Half-duplex default: mic frames are dropped while Rubi plays.
- *      Interrupt button stops every AudioBufferSourceNode, sends
- *      response.cancel, marks the active assistant turn
- *      stopped_early, and reopens the mic. Optional headphones
- *      barge-in keeps the mic open during playback and cancels it on
- *      input_audio_buffer.speech_started.
+ * Handlers: onUserPartial(text), onUserFinal(text, {seq}),
+ * onAssistantCaption(text), onAssistantFinal(text, {stopped, seq}),
+ * onAssistantStopped(), onSpeaking(bool), onTurnBegin() -> seq,
+ * onToolCall(args) -> Promise<string>, onDrop(reason), onError(detail).
  */
 
-const PLAYBACK_DRAIN_POLL_MS = 250;
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SETUP_TIMEOUT_MS = 20000;
+const RATE = 24000;
+const DRAIN_POLL_MS = 40;
+const FINISH_TRANSCRIPT_WAIT_MS = 1500;
+// response.created normally follows response.create within a second. If it
+// never comes, the mic must not stay held (plan 6.2 rule 5).
+const RESPONSE_START_TIMEOUT_MS = 6000;
+const TOOL_FALLBACK =
+  '(The archive could not be reached. Continue from the conversation ' +
+  'alone; do not invent recorded details.)';
 
-function pcm16ToBase64(int16) {
-  const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+function base64FromInt16(frame) {
+  const bytes = new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
   let binary = '';
-
-  for (let index = 0; index < bytes.length; index += 1) {
-    binary += String.fromCharCode(bytes[index]);
+  const chunk = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunk));
   }
-
   return btoa(binary);
 }
 
-function base64ToPcm16(base64) {
-  const binary = atob(base64);
-  const buffer = new ArrayBuffer(binary.length);
-  const view = new Uint8Array(buffer);
-
+function int16FromBase64(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
-    view[index] = binary.charCodeAt(index);
+    bytes[index] = binary.charCodeAt(index);
   }
-
-  return new Int16Array(buffer);
+  return new Int16Array(bytes.buffer, 0, Math.floor(bytes.length / 2));
 }
 
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const noop = () => {};
+
 export class GrokLive {
-  constructor({
-    token,
-    model,
-    voice,
-    instructions,
-    tools = [],
-    keyterms = [],
-    startSeq = 0,
-    bargeIn = false,
-    onUserPartial,
-    onUserTurn,
-    onAssistantCaption,
-    onAssistantTurn,
-    onToolLoaded,
-    onStatus,
-    onError,
-    onDrop,
-  }) {
-    this.token = token;
-    this.model = model;
-    this.voice = voice;
-    this.instructions = instructions;
-    this.tools = tools;
-    this.keyterms = keyterms;
+  constructor({ prep, capture, bargeIn = false, handlers = {} }) {
+    this.prep = prep;
+    this.capture = capture;
     this.bargeIn = bargeIn;
+    this.h = {
+      onUserPartial: noop,
+      onUserFinal: noop,
+      onAssistantCaption: noop,
+      onAssistantFinal: noop,
+      onAssistantStopped: noop,
+      onSpeaking: noop,
+      onTurnBegin: () => null,
+      onToolCall: async () => TOOL_FALLBACK,
+      onDrop: noop,
+      onError: noop,
+      ...handlers,
+    };
 
-    this.onUserPartial = onUserPartial || (() => {});
-    this.onUserTurn = onUserTurn || (() => {});
-    this.onAssistantCaption = onAssistantCaption || (() => {});
-    this.onAssistantTurn = onAssistantTurn || (() => {});
-    this.onToolLoaded = onToolLoaded || (() => {});
-    this.onStatus = onStatus || (() => {});
-    this.onError = onError || (() => {});
-    this.onDrop = onDrop || (() => {});
-
-    this.sampleRate = 24000;
     this.ws = null;
-    this.context = null;
-    this.mic = null;
-
     this.ready = false;
-    this.closed = false;
+    this.closing = false;
     this.finishing = false;
-    this.interrupted = false;
 
-    this.committedItemIds = new Set();
-    // Continues the delta-IndexedDB sequence across reconnects so new
-    // turns never overwrite recovery rows written before the drop.
-    this.turnSeq = Math.max(0, Number(startSeq) || 0);
-    this.userCapture = null;
-
-    this.activeResponseDone = null;
-    // Interrupt fence: audio and transcript events of a cancelled
-    // response that were already in flight must not play or commit.
-    this.activeResponseId = null;
-    this.cancelledResponseId = null;
-    this.discardingResponse = false;
-    this.resolveActiveResponseDone = null;
-
-    this.activeAssistant = null;
-    this.pendingToolCalls = 0;
-    this.playbackSources = new Set();
-    this.playHead = 0;
-    this.playing = false;
+    this.sources = new Set();
+    this.playbackEnd = 0;
     this.drainTimer = null;
-    this.playbackHinted = false;
+    this.drainDeadline = 0;
+
+    this.responses = new Map(); // response id -> entry
+    this.active = null; // {id, seq, caption, committed, entry}
+    this.cancelled = new Set();
+    this.pendingTools = new Set(); // {cancelled} per in-flight tool call
+    this.speaking = false;
+    this.requested = false; // response.create sent, response.created not yet
+    this.requestTimer = null;
+
+    this.userItems = new Set();
+    this.userTurnOpen = false;
+    this.userSeq = null; // reserved slot for the turn being spoken
+    this.audioSinceFinal = false; // owner's frames sent, not yet transcribed
   }
 
-  /* ------------------------------------------------------------ setup */
-
-  async start() {
-    this.context = new AudioContext();
-
-    this.mic = new (await this.loadMicCapture())({
-      context: this.context,
-      targetRate: this.sampleRate,
-      lowpassHz: 11000,
-      // The worklet posts a bare ArrayBuffer: wrap it as Int16 (a raw
-      // buffer encodes to an EMPTY base64 string) and batch it into
-      // 50 ms frames instead of hundreds of tiny messages per second.
-      onFrame: (buffer) => this.mic.queueFrames(
-        new Int16Array(buffer),
-        (frame) => this.sendAudioFrame(frame),
-      ),
-      // A dead mic track (call, Siri, route change) never recovers on
-      // its own: treat it as a drop so the reconnect banner appears and
-      // the timer freezes, instead of a silent, still-running session.
-      onTrackEnded: () => this.handleClose(),
-    });
-
-    await this.openSocket();
-
-    await this.mic.start();
-    this.mic.openMic();
-  }
-
-  async loadMicCapture() {
-    const module = await import('./audio-capture.js');
-    return module.MicCapture;
-  }
-
-  openSocket() {
-    const url = `wss://api.x.ai/v1/realtime?model=${
-      encodeURIComponent(this.model)
-    }`;
-
-    this.ws = new WebSocket(url, [`xai-client-secret.${this.token}`]);
+  connect() {
+    const url =
+      `wss://api.x.ai/v1/realtime?model=${encodeURIComponent(this.prep.model)}`;
+    const ws = new WebSocket(url, [`xai-client-secret.${this.prep.token}`]);
+    this.ws = ws;
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      const timeout = setTimeout(() => {
+
+      const failSetup = (error) => {
         if (settled) return;
         settled = true;
-        reject(new Error('The voice connection timed out.'));
-        try { this.ws.close(); } catch {}
-      }, 20000);
-
-      this.ws.onopen = () => {
-        this.sendJson(this.sessionUpdate());
+        clearTimeout(timer);
+        reject(error);
       };
 
-      this.ws.onmessage = (event) => {
-        let message;
+      const timer = setTimeout(() => {
+        failSetup(new Error('Voice setup timed out.'));
+        try { ws.close(); } catch {}
+      }, SETUP_TIMEOUT_MS);
 
+      ws.addEventListener('open', () => {
+        this.send({
+          type: 'session.update',
+          session: {
+            instructions: this.prep.instructions,
+            voice: this.prep.voice,
+            turn_detection: { type: 'server_vad' },
+            tools: this.prep.tools || [],
+            audio: {
+              input: {
+                format: { type: 'audio/pcm', rate: RATE },
+                transcription: this.transcription(),
+              },
+              output: { format: { type: 'audio/pcm', rate: RATE } },
+            },
+          },
+        });
+      });
+
+      ws.addEventListener('message', (event) => {
+        let message;
         try {
           message = JSON.parse(event.data);
         } catch {
           return;
         }
 
-        if (!settled && message.type === 'session.updated') {
-          settled = true;
-          clearTimeout(timeout);
-          this.ready = true;
-          resolve();
-          return;
-        }
-
-        if (!settled && message.type === 'error') {
-          settled = true;
-          clearTimeout(timeout);
-          reject(new Error(this.errorText(message)));
-          return;
-        }
-
-        this.handleEvent(message);
-      };
-
-      this.ws.onerror = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        reject(new Error('The voice connection could not be opened.'));
-      };
-
-      this.ws.onclose = (event) => {
         if (!settled) {
-          settled = true;
-          clearTimeout(timeout);
-          reject(new Error(
-            `The voice connection closed during setup (code ${event.code}).`,
-          ));
+          if (message.type === 'session.updated') {
+            settled = true;
+            clearTimeout(timer);
+            this.ready = true;
+            resolve();
+          } else if (message.type === 'error') {
+            failSetup(new Error(message.error?.message || 'Voice setup failed.'));
+            try { ws.close(); } catch {}
+          }
           return;
         }
 
-        this.handleClose(event);
-      };
+        this.handle(message);
+      });
+
+      ws.addEventListener('close', () => {
+        if (!settled) {
+          failSetup(new Error('The voice connection closed during setup.'));
+          return;
+        }
+        this.ready = false;
+        if (!this.closing) {
+          this.closing = true;
+          clearTimeout(this.drainTimer);
+          this.stopPlayback();
+          this.capture.hold();
+          this.h.onDrop('The voice connection dropped.');
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        if (!settled) failSetup(new Error('The voice connection could not be opened.'));
+      });
     });
   }
 
-  sessionUpdate() {
-    return {
-      type: 'session.update',
-      session: {
-        voice: this.voice,
-        instructions: this.instructions,
-        turn_detection: { type: 'server_vad' },
-        tools: this.tools,
-        audio: {
-          input: {
-            format: {
-              type: 'audio/pcm',
-              rate: this.sampleRate,
-            },
-            transcription: this.keyterms.length
-              ? { keyterms: this.keyterms }
-              : {},
-          },
-          output: {
-            format: {
-              type: 'audio/pcm',
-              rate: this.sampleRate,
-            },
-          },
-        },
-      },
-    };
+  /*
+   * Suburb and family names the archive already knows, so speech-to-text
+   * hears "Mooroolbark" rather than a guess (plan Phase 0 / ADR-08). The
+   * key is omitted entirely when the glossary is empty.
+   */
+  transcription() {
+    const keyterms = (this.prep.keyterms || [])
+      .map((term) => String(term || '').trim())
+      .filter(Boolean);
+    return keyterms.length ? { keyterms } : {};
   }
 
-  /* ------------------------------------------------------- transport */
+  /** greet=true asks Rubi to open; a reconnect continues without one. */
+  start({ greet }) {
+    if (greet) this.requestResponse();
+    else this.updateMic();
+  }
 
-  sendJson(object) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(object));
+  requestResponse() {
+    clearTimeout(this.requestTimer);
+
+    if (!this.send({ type: 'response.create' })) {
+      // The socket is gone; holding the mic for a response that can never
+      // arrive would mute the owner for the rest of the session.
+      this.requested = false;
+      this.updateMic();
+      return;
+    }
+
+    this.requested = true;
+    this.requestTimer = setTimeout(() => {
+      this.requested = false;
+      this.updateMic();
+    }, RESPONSE_START_TIMEOUT_MS);
+    this.updateMic();
+  }
+
+  send(payload) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  sendAudioFrame(int16) {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
-
-    this.sendJson({
+  sendAudio(frame) {
+    if (!this.ready || this.closing) return;
+    if (this.send({
       type: 'input_audio_buffer.append',
-      audio: pcm16ToBase64(int16),
-    });
+      audio: base64FromInt16(frame),
+    })) {
+      this.audioSinceFinal = true;
+    }
   }
 
-  /* ---------------------------------------------------------- events */
+  /*
+   * The one mic rule. Rubi has the floor while a tool call is pending and,
+   * in loudspeaker mode, from the moment a response is requested until her
+   * playback drains. Otherwise the owner's mic is open.
+   */
+  updateMic() {
+    const rubiHasFloor =
+      this.toolHolding() || (!this.bargeIn && (this.requested || this.speaking));
 
-  handleEvent(message) {
-    switch (message.type) {
-      case 'session.updated':
-        break;
+    if (this.closing || rubiHasFloor) this.capture.hold();
+    else this.capture.open();
+  }
 
-      case 'input_audio_buffer.speech_started':
-        this.onUserPartial('');
-        if (this.bargeIn && this.playing) {
-          this.interrupt();
-        }
-        break;
+  /** True while a tool call that will still be answered is in flight. */
+  toolHolding() {
+    for (const pending of this.pendingTools) {
+      if (!pending.cancelled) return true;
+    }
+    return false;
+  }
 
-      case 'input_audio_buffer.speech_stopped':
-        break;
+  /** Reserve this turn's place in the transcript the moment it starts. */
+  beginTurn() {
+    const seq = this.h.onTurnBegin();
+    return Number.isFinite(seq) ? seq : null;
+  }
 
-      case 'conversation.item.input_audio_transcription.updated':
-        // Cumulative snapshot — always overwrite, never append.
-        this.userCapture = {
-          item_id: message.item_id,
-          transcript: String(message.transcript || ''),
-        };
-        this.onUserPartial(this.userCapture.transcript);
-        break;
+  /* --------------------------------------------------------- events */
 
-      case 'conversation.item.input_audio_transcription.completed':
-        this.commitUserTurn(message);
-        break;
+  handle(message) {
+    const type = String(message.type || '');
+    const responseId = message.response_id || message.response?.id || null;
 
+    // Finishing: Rubi has been stopped; only the owner's words still count.
+    if (this.finishing && type.startsWith('response.')) return;
+
+    switch (type) {
       case 'response.created':
-        this.activeResponseId = message.response?.id || null;
-        this.discardingResponse = false;
-        this.interrupted = false;
-        this.activeResponseDone = new Promise((resolve) => {
-          this.resolveActiveResponseDone = resolve;
-        });
-        this.activeAssistant = {
-          itemId: null,
-          text: '',
-          stoppedEarly: false,
-        };
-        this.holdMicForPlayback();
+        this.onResponseCreated(message.response?.id || null);
         break;
 
       case 'response.output_audio.delta':
-        if (this.isCancelledOutput(message)) break;
-        this.playPcm(message.delta);
+        if (this.isCancelled(responseId)) return;
+        if (message.delta) this.play(message.delta);
         break;
 
       case 'response.output_audio_transcript.delta':
-        if (this.isCancelledOutput(message)) break;
-        if (!this.activeAssistant) {
-          this.activeAssistant = {
-            itemId: message.item_id || null,
-            text: '',
-            stoppedEarly: false,
-          };
-        }
-        this.activeAssistant.text += String(message.delta || '');
-        this.activeAssistant.itemId =
-          this.activeAssistant.itemId || message.item_id || null;
-        this.onAssistantCaption(this.activeAssistant.text);
+        if (this.isCancelled(responseId) || !this.active) return;
+        this.active.caption += message.delta || '';
+        this.h.onAssistantCaption(this.active.caption);
         break;
 
-      case 'response.output_audio_transcript.done':
-        // The interrupted turn was already committed as stopped_early.
-        if (this.isCancelledOutput(message)) break;
-        this.commitAssistantTurn(
-          String(message.transcript || this.activeAssistant?.text || ''),
-        );
-        // Committed: interrupt() / finish() must not commit it again.
-        this.activeAssistant = null;
-        this.onAssistantCaption('');
+      case 'response.output_audio_transcript.done': {
+        if (this.isCancelled(responseId) || !this.active) return;
+        const text = String(message.transcript || this.active.caption || '').trim();
+        const seq = this.active.seq;
+        this.active.committed = true;
+        this.active.caption = '';
+        this.h.onAssistantCaption('');
+        if (text) this.h.onAssistantFinal(text, { stopped: false, seq });
         break;
+      }
 
       case 'response.function_call_arguments.done':
-        this.handleToolCall(message);
+        this.runTool(message, responseId);
         break;
 
       case 'response.done':
-        if (this.resolveActiveResponseDone) {
-          this.resolveActiveResponseDone();
-          this.resolveActiveResponseDone = null;
-        }
-        this.pollPlaybackDrain();
+        this.onResponseDone(responseId);
         break;
 
-      case 'error':
-        this.onError(this.errorText(message));
+      case 'input_audio_buffer.speech_started':
+        this.openUserTurn();
+        if (this.bargeIn && this.speaking) this.interrupt();
         break;
+
+      case 'conversation.item.input_audio_transcription.updated': {
+        // Cumulative snapshot: always replace, never append.
+        const text = String(message.transcript || '');
+        if (text.trim()) this.openUserTurn();
+        this.h.onUserPartial(text);
+        break;
+      }
+
+      case 'conversation.item.input_audio_transcription.completed':
+        this.onUserCompleted(message.item_id, message.transcript);
+        break;
+
+      case 'error': {
+        // A fatal problem closes the socket, which the app handles as a
+        // drop. A failed request must not leave the owner muted, so the
+        // floor goes back to them, and the failure is shown on screen
+        // rather than only in the console.
+        const detail = message.error?.message || 'The voice service reported an error.';
+        console.warn('Grok Voice:', message.error || message);
+        clearTimeout(this.requestTimer);
+        this.requested = false;
+        if (!this.active || this.active.entry.finished) this.updateMic();
+        // While finishing, the buffer commit drain() sends can be refused
+        // when nothing is buffered; that is expected, not news.
+        if (!this.finishing && !this.closing) this.h.onError(String(detail));
+        break;
+      }
 
       default:
         break;
     }
   }
 
-  isCancelledOutput(message) {
-    if (message.response_id) {
-      return message.response_id === this.cancelledResponseId;
+  openUserTurn() {
+    if (!this.userTurnOpen) {
+      this.userTurnOpen = true;
+      if (this.userSeq === null) this.userSeq = this.beginTurn();
     }
-    return this.discardingResponse;
   }
 
-  errorText(message) {
-    const detail = message.error ?? message;
-
-    if (typeof detail === 'string') return detail;
-
-    return String(
-      detail?.message ||
-      detail?.error?.message ||
-      'Voice provider error',
-    );
+  isCancelled(responseId) {
+    return Boolean(responseId && this.cancelled.has(responseId));
   }
 
-  /* ----------------------------------------------------------- turns */
+  onResponseCreated(id) {
+    this.requested = false;
+    clearTimeout(this.requestTimer);
+    clearTimeout(this.drainTimer);
 
-  commitUserTurn(message) {
-    const itemId = message.item_id;
-    const text = String(message.transcript || '').trim();
+    let resolve;
+    const done = new Promise((r) => { resolve = r; });
+    const entry = { done, resolve, finished: false };
+    if (id) this.responses.set(id, entry);
 
-    this.userCapture = null;
-    this.onUserPartial('');
-
-    if (!text) return;
-    if (itemId && this.committedItemIds.has(itemId)) return;
-
-    if (itemId) this.committedItemIds.add(itemId);
-
-    this.turnSeq += 1;
-    this.onUserTurn({
-      seq: this.turnSeq,
-      speaker: 'user',
-      text,
-      stopped_early: false,
-    });
+    this.active = { id, seq: this.beginTurn(), caption: '', committed: false, entry };
+    this.setSpeaking(true);
   }
 
-  /* Commits the latest cumulative user snapshot that never reached
-   * `.completed` (Finish tapped or socket dropped mid-sentence). The
-   * item-id guard in commitUserTurn prevents any duplicate. */
-  flushUserCapture() {
-    const pending = this.userCapture;
+  onResponseDone(id) {
+    const entry = (id && this.responses.get(id)) || this.active?.entry;
+    if (entry && !entry.finished) {
+      entry.finished = true;
+      entry.resolve();
+    }
+    if (id) this.responses.delete(id);
 
-    if (!pending || !String(pending.transcript || '').trim()) return;
-
-    this.commitUserTurn({
-      item_id: pending.item_id,
-      transcript: pending.transcript,
-    });
+    if (this.active && (!id || this.active.id === id)) {
+      // A response cut off mid-caption still leaves its words on record.
+      if (!this.active.committed && this.active.caption.trim()) {
+        this.h.onAssistantFinal(this.active.caption.trim(), {
+          stopped: this.isCancelled(id),
+          seq: this.active.seq,
+        });
+        this.h.onAssistantCaption('');
+      }
+      this.active.committed = true;
+      this.active.caption = '';
+      this.waitForDrain();
+    }
   }
 
-  commitAssistantTurn(text) {
-    const trimmed = String(text || '').trim();
-    const stoppedEarly = Boolean(this.interrupted);
+  onUserCompleted(itemId, transcript) {
+    if (itemId && this.userItems.has(itemId)) return;
+    if (itemId) this.userItems.add(itemId);
 
-    this.onAssistantCaption('');
-
-    if (!trimmed && !stoppedEarly) return;
-    if (!trimmed) return;
-
-    if (stoppedEarly) this.interrupted = false;
-
-    this.turnSeq += 1;
-    this.onAssistantTurn({
-      seq: this.turnSeq,
-      speaker: 'assistant',
-      text: trimmed,
-      stopped_early: stoppedEarly,
-    });
+    const seq = this.userSeq;
+    this.userTurnOpen = false;
+    this.userSeq = null;
+    this.audioSinceFinal = false;
+    this.h.onUserPartial('');
+    const text = String(transcript || '').trim();
+    if (text) this.h.onUserFinal(text, { seq });
   }
 
-  /* ---------------------------------------- tool: load_topic_context */
+  /* ------------------------------------------------------- tool call */
 
-  async handleToolCall(message) {
+  async runTool(message, responseId) {
+    const entry =
+      (responseId && this.responses.get(responseId)) || this.active?.entry;
+    const activeResponseDone = entry && !entry.finished
+      ? entry.done
+      : Promise.resolve();
+
     let args = {};
-
     try {
       args = JSON.parse(message.arguments || '{}');
     } catch {
       args = {};
     }
 
-    const topic = String(args.topic || '').trim();
-    // The backend types era_id/arc_id as UUIDs: a hallucinated
-    // non-UUID would 422 the whole lookup, so drop it instead.
-    const asUuid = (value) => (UUID_PATTERN.test(String(value || ''))
-      ? String(value)
-      : null);
-    const target = {
-      topic,
-      era_id: asUuid(args.era_id),
-      arc_id: asUuid(args.arc_id),
-    };
-    this.pendingToolCalls += 1;
+    const pending = { cancelled: false };
+    this.pendingTools.add(pending);
+    this.updateMic();
 
-    // Rule 1: the dossier fetch and the CURRENT response completion are
-    // awaited together BEFORE the continuation response is requested.
-    const dossierPromise = (async () => {
-      const { api } = await import('./api.js');
+    const dossierPromise = Promise.resolve()
+      .then(() => this.h.onToolCall(args))
+      .catch(() => TOOL_FALLBACK);
 
-      if (!topic) {
-        return {
-          dossier_text: (
-            '(No topic phrase was supplied. Continue from the ' +
-            'conversation alone.)'
-          ),
-          recalled_moment_ids: [],
-        };
-      }
+    // Never wait for response.done AFTER sending the output: both are
+    // awaited together, then the continuation is sent.
+    const [dossierText] = await Promise.all([dossierPromise, activeResponseDone]);
 
-      return api('/v1/archive/dossier', {
-        method: 'POST',
-        body: target,
-      });
-    })();
-
-    let dossier;
-
-    try {
-      [dossier] = await Promise.all([
-        dossierPromise,
-        this.activeResponseDone || Promise.resolve(),
-      ]);
-    } catch (error) {
-      dossier = {
-        dossier_text: (
-          '(The archive could not be reached. Continue from the ' +
-          'conversation alone and do not invent recorded details.)'
-        ),
-        recalled_moment_ids: [],
-      };
-      this.onError(error.message);
+    this.pendingTools.delete(pending);
+    if (this.closing || this.finishing || !this.ready) {
+      this.updateMic();
+      return;
     }
 
-    // The target goes back with the dossier so a reconnect can rebuild
-    // the context for the topic actually being discussed.
-    this.onToolLoaded(dossier, topic ? target : null);
-
-    this.sendJson({
+    // The call is always answered, even when the owner interrupted while it
+    // was in flight: an unanswered function call leaves the conversation
+    // stuck. Only the continuation is dropped, so the floor stays his.
+    this.send({
       type: 'conversation.item.create',
       item: {
         type: 'function_call_output',
         call_id: message.call_id,
-        output: JSON.stringify({
-          dossier_text: dossier.dossier_text,
-        }),
+        output: String(dossierText || TOOL_FALLBACK),
       },
     });
 
-    // Every tool call of a response awaits the same completion; only the
-    // last output to land requests the single continuation response.
-    this.pendingToolCalls -= 1;
-    if (this.pendingToolCalls === 0) {
-      this.sendJson({ type: 'response.create' });
-    }
+    if (pending.cancelled) this.updateMic();
+    else this.requestResponse();
   }
 
   /* -------------------------------------------------------- playback */
 
-  playPcm(base64) {
-    if (!this.context || this.context.state === 'closed') return;
+  play(base64) {
+    const context = this.capture.context;
+    if (!context || context.state === 'closed') return;
 
-    const samples = base64ToPcm16(base64);
+    const pcm = int16FromBase64(base64);
+    if (!pcm.length) return;
 
-    if (!samples.length) return;
-
-    const buffer = this.context.createBuffer(
-      1,
-      samples.length,
-      this.sampleRate,
-    );
+    const buffer = context.createBuffer(1, pcm.length, RATE);
     const channel = buffer.getChannelData(0);
-
-    for (let index = 0; index < samples.length; index += 1) {
-      channel[index] = samples[index] / 32768;
+    for (let index = 0; index < pcm.length; index += 1) {
+      channel[index] = pcm[index] / 32768;
     }
 
-    const source = this.context.createBufferSource();
+    const source = context.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.context.destination);
+    source.connect(context.destination);
 
-    const startAt = Math.max(
-      this.context.currentTime + 0.02,
-      this.playHead,
-    );
-
+    const startAt = Math.max(context.currentTime + 0.015, this.playbackEnd);
     source.start(startAt);
-    this.playHead = startAt + buffer.duration;
-    this.playing = true;
-    this.playbackSources.add(source);
+    this.playbackEnd = startAt + buffer.duration;
+    this.sources.add(source);
 
     source.onended = () => {
-      this.playbackSources.delete(source);
+      this.sources.delete(source);
+      try { source.disconnect(); } catch {}
     };
   }
 
-  holdMicForPlayback() {
-    if (this.bargeIn || !this.mic) return;
-    this.mic.holdMic(false);
+  stopPlayback() {
+    for (const source of this.sources) {
+      try { source.stop(); } catch {}
+      try { source.disconnect(); } catch {}
+    }
+    this.sources.clear();
+    const context = this.capture.context;
+    this.playbackEnd = context ? context.currentTime : 0;
   }
 
-  reopenMic() {
-    if (this.finishing || !this.mic) return;
-    this.mic.openMic();
-  }
-
-  pollPlaybackDrain() {
+  /** response.done is delivery, not playback: reopen the mic once drained. */
+  waitForDrain() {
     clearTimeout(this.drainTimer);
+    const context = this.capture.context;
+    const remainingMs = context
+      ? Math.max(0, (this.playbackEnd - context.currentTime) * 1000)
+      : 0;
+    this.drainDeadline = performance.now() + remainingMs + 1500;
+    this.pollDrain();
+  }
 
-    if (this.finishing || this.closed) return;
+  pollDrain() {
+    if (this.closing) return;
+    if (this.active && !this.active.entry.finished) return;
 
-    const context = this.context;
-    const drained = Boolean(
-      context &&
-      context.state !== 'closed' &&
-      this.playbackSources.size === 0 &&
-      context.currentTime >= this.playHead,
-    );
+    const context = this.capture.context;
+    const drained =
+      (this.sources.size === 0 &&
+        (!context || context.currentTime >= this.playbackEnd)) ||
+      performance.now() > this.drainDeadline;
 
-    if (drained) {
-      this.playing = false;
-      this.playHead = 0;
-      this.reopenMic();
+    if (drained && !this.toolHolding()) {
+      this.setSpeaking(false);
       return;
     }
 
-    this.drainTimer = setTimeout(
-      () => this.pollPlaybackDrain(),
-      PLAYBACK_DRAIN_POLL_MS,
-    );
+    this.drainTimer = setTimeout(() => this.pollDrain(), DRAIN_POLL_MS);
   }
 
-  /* ------------------------------------------------------- interrupt */
+  setSpeaking(value) {
+    if (this.speaking !== value) {
+      this.speaking = value;
+      this.h.onSpeaking(value);
+    }
+    this.updateMic();
+  }
 
+  setBargeIn(value) {
+    this.bargeIn = Boolean(value);
+    this.updateMic();
+  }
+
+  /** Interrupt Rubi: stop audio now, cancel upstream, reopen the mic. */
   interrupt() {
-    for (const source of this.playbackSources) {
-      try { source.stop(); } catch {}
+    const response = this.active;
+    this.stopPlayback();
+    clearTimeout(this.drainTimer);
+    clearTimeout(this.requestTimer);
+    this.requested = false;
+
+    // A tool call still in flight would otherwise hold the mic and then
+    // start Rubi talking again the moment it lands.
+    for (const pending of this.pendingTools) pending.cancelled = true;
+
+    if (response) {
+      if (!response.entry.finished) this.send({ type: 'response.cancel' });
+      if (response.id) this.cancelled.add(response.id);
+
+      if (!response.committed) {
+        const text = response.caption.trim();
+        response.committed = true;
+        response.caption = '';
+        this.h.onAssistantCaption('');
+        if (text) this.h.onAssistantFinal(text, { stopped: true, seq: response.seq });
+      } else {
+        // Her caption finished before the audio did: the last assistant
+        // turn on record was still cut off.
+        this.h.onAssistantStopped();
+      }
+
+      // A cancelled response may never send response.done.
+      if (!response.entry.finished) {
+        response.entry.finished = true;
+        response.entry.resolve();
+      }
     }
-    this.playbackSources.clear();
-    this.playing = false;
-    this.playHead = this.context?.currentTime || 0;
 
-    // Flag BEFORE committing so the truncated turn is recorded as
-    // stopped_early (Trap 3) instead of a complete assistant turn.
-    this.interrupted = true;
-    this.cancelledResponseId = this.activeResponseId;
-    this.discardingResponse = true;
-
-    if (this.activeAssistant && this.activeAssistant.text.trim()) {
-      this.commitAssistantTurn(this.activeAssistant.text);
-      this.activeAssistant = null;
-    }
-
-    this.sendJson({ type: 'response.cancel' });
-    this.reopenMic();
+    this.setSpeaking(false);
   }
 
-  setBargeIn(enabled) {
-    this.bargeIn = Boolean(enabled);
-
-    if (this.bargeIn) {
-      this.reopenMic();
-    } else if (this.playing) {
-      this.holdMicForPlayback();
-    }
-  }
-
-  /* --------------------------------------------------------- finish */
-
-  async finish() {
+  /*
+   * Before Finish closes the socket: stop Rubi, ignore any new response,
+   * and get the owner's last words transcribed. Frames sent since the last
+   * final are committed explicitly rather than left to the server's voice
+   * detection, which may never hear the end of the sentence because the
+   * mic stops with the tap. The wait is bounded; a refusal to commit an
+   * empty buffer is an expected error and is not surfaced.
+   */
+  async drain(ms = FINISH_TRANSCRIPT_WAIT_MS) {
+    this.stopPlayback();
+    clearTimeout(this.drainTimer);
+    clearTimeout(this.requestTimer);
     this.finishing = true;
-    clearTimeout(this.drainTimer);
 
-    this.mic?.holdMic(true);
+    const pendingWords = () => this.userTurnOpen || this.audioSinceFinal;
+    if (pendingWords()) this.send({ type: 'input_audio_buffer.commit' });
 
-    this.flushUserCapture();
-
-    // The session is ending mid-response: mark the truncated turn as
-    // stopped_early before committing it.
-    this.interrupted = true;
-
-    if (this.activeAssistant?.text.trim()) {
-      this.commitAssistantTurn(this.activeAssistant.text);
-      this.activeAssistant = null;
-    }
-
-    for (const source of this.playbackSources) {
-      try { source.stop(); } catch {}
-    }
-    this.playbackSources.clear();
-    this.playing = false;
-
-    this.sendJson({ type: 'response.cancel' });
-
-    this.closed = true;
-
-    if (this.ws) {
-      try { this.ws.close(); } catch {}
-    }
-
-    this.mic?.close();
-
-    if (this.context && this.context.state !== 'closed') {
-      this.context.close().catch(() => {});
+    const deadline = performance.now() + ms;
+    while (pendingWords() && this.ready && performance.now() < deadline) {
+      await wait(DRAIN_POLL_MS);
     }
   }
 
-  handleClose() {
-    if (this.finishing || this.closed) return;
-
-    this.closed = true;
+  close() {
+    this.closing = true;
+    this.ready = false;
     clearTimeout(this.drainTimer);
-    this.mic?.holdMic(true);
-
-    this.flushUserCapture();
-
-    this.onDrop();
+    clearTimeout(this.requestTimer);
+    this.stopPlayback();
+    this.capture.hold();
+    try { this.ws?.close(); } catch {}
   }
 }

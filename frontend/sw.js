@@ -1,21 +1,20 @@
-const CACHE_NAME = 'life-bio-v2-2026-12-08-r6';
-const BUILD_ID = 'life-bio-v2-2026-12-08-r6';
+const CACHE_NAME = 'life-bio-2026-12-08c-v2-river';
+const BUILD_ID = '2026-12-08b-v2-river';
 
-// Every ES module of the v2 app is critical: missing one module would
-// break the app shell on the next offline launch. The list must be
-// updated atomically whenever js/ modules are added or renamed.
+// Every ES module is part of the shell: one missing module breaks the next
+// offline launch, so this list changes whenever js/ gains or renames a file.
 const APP_SHELL_CRITICAL = [
   './',
   './index.html',
   './styles.css',
-  './manifest.json',
-  './pcm-worklet.js',
-  './vendor/vue.global.prod.js',
+  './js/app.js',
   './js/api.js',
   './js/audio-capture.js',
   './js/grok-live.js',
   './js/aai-record.js',
-  './js/app.js',
+  './pcm-worklet.js',
+  './manifest.json',
+  './vendor/vue.global.prod.js',
 ];
 
 const APP_SHELL_OPTIONAL = [
@@ -24,7 +23,6 @@ const APP_SHELL_OPTIONAL = [
   './assets/icon-512.png',
   './assets/icon-maskable-512.png',
   './assets/apple-touch-icon.png',
-  './assets/background.svg',
 ];
 
 self.addEventListener('install', (event) => {
@@ -67,16 +65,9 @@ self.addEventListener('fetch', (event) => {
 
   if (request.method !== 'GET') return;
 
-  // Private application data and all voice-provider traffic bypass Cache
-  // Storage. This covers the api.php proxy, ephemeral token flows, and
-  // the direct browser sockets to xAI and AssemblyAI.
-  if (
-    url.pathname.endsWith('/api.php') ||
-    url.hostname.endsWith('assemblyai.com') ||
-    url.hostname.endsWith('x.ai')
-  ) {
-    return;
-  }
+  // Private archive data bypasses Cache Storage. Voice traffic is
+  // WebSocket-only and never reaches a service worker.
+  if (url.pathname.endsWith('/api.php')) return;
 
   if (url.origin !== self.location.origin) {
     event.respondWith(
@@ -98,13 +89,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // The shell is served from this worker's own cache, so index.html and
-  // the cache-first modules always come from the same build. A new build
-  // arrives through the worker update banner, never as a half-mixed shell.
   if (request.mode === 'navigate') {
     event.respondWith(
-      caches.match('./index.html', { cacheName: CACHE_NAME })
-        .then((cached) => cached || fetch(request)),
+      fetch(request)
+        .then((response) => {
+          const copy = response.clone();
+          caches.open(CACHE_NAME)
+            .then((cache) => cache.put('./index.html', copy))
+            .catch(() => {});
+
+          return response;
+        })
+        .catch(() => caches.match('./index.html')),
     );
     return;
   }
