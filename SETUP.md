@@ -295,6 +295,18 @@ must be `403 ACCESS_DENIED`:
 curl -i "https://SITE/api.php?path=/v1/bootstrap"
 ```
 
+### 3.1 Smoke test everything
+
+`backend/scripts/smoke_test.py` checks the backend, both API keys, the
+access gate and the app shell, without writing anything. On the droplet:
+
+```bash
+python3 /root/life-bio/backend/scripts/smoke_test.py https://SITE ACCESS_TOKEN
+```
+
+Leave off the two arguments to check the backend alone. Every line
+should say `PASS`.
+
 ---
 
 ## 4. Turn the 8 v1 conversations into moments
