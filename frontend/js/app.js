@@ -605,7 +605,7 @@ const CaptureConsole = {
     mode: { type: String, required: true },
     capture: { type: Object, required: true },
     timeLabel: { type: String, required: true },
-    bargeIn: { type: Boolean, default: false },
+    bargeIn: { type: Boolean, default: true },
     recoveryOk: { type: Boolean, default: true },
   },
   emits: [
@@ -1037,7 +1037,7 @@ const app = Vue.createApp({
       capture: null,
       timer: null,
       liveErrorTimer: null,
-      bargeIn: false,
+      bargeIn: true,
 
       session: null,
       summaryDraft: null,
@@ -1302,7 +1302,8 @@ const app = Vue.createApp({
     this.iosDevice = /iphone|ipad|ipod/i.test(navigator.userAgent);
     this.installDismissed =
       localStorage.getItem('life-bio-install-dismissed') === '1';
-    this.bargeIn = localStorage.getItem('life-bio-barge-in') === '1';
+    // Default ON (assumes headphones): only an explicit '0' turns it off.
+    this.bargeIn = localStorage.getItem('life-bio-barge-in') !== '0';
 
     window.addEventListener('beforeinstallprompt', (event) => {
       event.preventDefault();
