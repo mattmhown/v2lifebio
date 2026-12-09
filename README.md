@@ -151,20 +151,17 @@ extract → review → commit loop (requires `SUPABASE_URL`,
 
 ### 2. FastAPI droplet service
 
-System Python 3.10+, no virtualenv:
+System Python 3.10+, no virtualenv, run as root from `/root/life-bio`:
 
 ```
-id lifebio || sudo useradd -r -s /usr/sbin/nologin lifebio
-sudo mkdir -p /opt/life-bio
-sudo rsync -a --exclude '.env' --exclude '__pycache__' backend/ /opt/life-bio/backend/
-sudo rsync -a data/ /opt/life-bio/data/
-sudo python3 -m pip install -r /opt/life-bio/backend/requirements.txt
-# Ubuntu 23.04+ / Debian 12+: add --break-system-packages to the line above
-sudo cp /opt/life-bio/backend/.env.example /opt/life-bio/backend/.env
-# fill in real values, then hand the file to the service user: the backend
-# reads it itself as lifebio, so a root-owned 600 file fails at startup
-sudo chown lifebio:lifebio /opt/life-bio/backend/.env
-sudo chmod 600 /opt/life-bio/backend/.env
+mkdir -p /root/life-bio
+rsync -a --exclude '.env' --exclude '__pycache__' backend/ /root/life-bio/backend/
+rsync -a data/ /root/life-bio/data/
+python3 -m pip install --break-system-packages --ignore-installed -r /root/life-bio/backend/requirements.txt
+# Ubuntu 22.04 / Debian 11: drop both flags (SETUP.md 2.4 explains them)
+cp /root/life-bio/backend/.env.example /root/life-bio/backend/.env
+# fill in real values, then:
+chmod 600 /root/life-bio/backend/.env
 ```
 
 `/etc/systemd/system/life-bio-api.service` (based on the proven v1 unit):
@@ -177,10 +174,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=lifebio
-Group=lifebio
+User=root
+Group=root
 # The backend is a package (relative imports): run it from the repo root.
-WorkingDirectory=/opt/life-bio
+WorkingDirectory=/root/life-bio
 # No EnvironmentFile: the backend loads backend/.env itself.
 ExecStart=/usr/bin/python3 -m uvicorn backend.main:app --host 127.0.0.1 --port 8787
 Restart=on-failure
@@ -192,8 +189,8 @@ WantedBy=multi-user.target
 ```
 
 ```
-sudo systemctl daemon-reload
-sudo systemctl enable --now life-bio-api
+systemctl daemon-reload
+systemctl enable --now life-bio-api
 curl -s http://127.0.0.1:8787/health
 ```
 

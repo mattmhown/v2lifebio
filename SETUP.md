@@ -2,7 +2,9 @@
 
 Four parts, in this order: the database, the backend on the droplet, the
 app on the web host, then turning your v1 conversations into v2 moments.
-The backend runs on the system Python, with no virtualenv.
+The backend runs on the system Python, with no virtualenv, as root, from
+`/root/life-bio`. Every droplet command below assumes you are logged in
+as root.
 
 ---
 
@@ -88,14 +90,14 @@ a scratch project or a local Postgres.
 
 ---
 
-## 2. Backend on the droplet (system Python, no venv)
+## 2. Backend on the droplet (system Python, no venv, as root)
 
 ### 2.1 Stop v1
 
 v2 uses the same service name and port as v1.
 
 ```bash
-sudo systemctl stop life-bio-api
+systemctl stop life-bio-api
 ```
 
 Leave `/opt/life-archive` where it is.
@@ -103,11 +105,11 @@ Leave `/opt/life-archive` where it is.
 ### 2.2 System packages
 
 ```bash
-sudo apt update
+apt update
 ```
 
 ```bash
-sudo apt install -y python3 python3-pip rsync git
+apt install -y python3 python3-pip rsync git
 ```
 
 ```bash
@@ -119,40 +121,56 @@ The version must be 3.10 or newer.
 ### 2.3 Get the code onto the droplet
 
 ```bash
-git clone https://github.com/mattmhown/v2lifebio.git ~/v2lifebio
+git clone https://github.com/mattmhown/v2lifebio.git /root/v2lifebio
 ```
 
 Check out the branch you merged into, then copy the backend and the
 legacy data (used only by the replay script in 4.2):
 
 ```bash
-sudo mkdir -p /opt/life-bio
+mkdir -p /root/life-bio
 ```
 
 ```bash
-sudo rsync -a --delete --exclude '.env' --exclude '__pycache__' ~/v2lifebio/backend/ /opt/life-bio/backend/
+rsync -a --delete --exclude '.env' --exclude '__pycache__' /root/v2lifebio/backend/ /root/life-bio/backend/
 ```
 
 ```bash
-sudo rsync -a ~/v2lifebio/data/ /opt/life-bio/data/
+rsync -a /root/v2lifebio/data/ /root/life-bio/data/
 ```
 
 ### 2.4 Python packages, installed system-wide
 
-```bash
-sudo python3 -m pip install -r /opt/life-bio/backend/requirements.txt
-```
-
-On Ubuntu 23.04+ and Debian 12+, pip refuses with
-`externally-managed-environment`. Then run:
+On Ubuntu 23.04+ and Debian 12+ (Ubuntu 24.04 droplets included):
 
 ```bash
-sudo python3 -m pip install --break-system-packages -r /opt/life-bio/backend/requirements.txt
+python3 -m pip install --break-system-packages --ignore-installed -r /root/life-bio/backend/requirements.txt
 ```
 
-This installs into `/usr/local/lib/python3.X/`. It leaves apt's own
-Python files alone but takes precedence over them, which is fine on a
-droplet dedicated to this app. Check it worked:
+Both flags are needed there:
+
+- Without `--break-system-packages`, pip stops with
+  `externally-managed-environment`. That is its standard refusal to
+  install outside a virtualenv; the flag says you mean it.
+- Without `--ignore-installed`, pip then fails part-way with
+  `Cannot uninstall typing_extensions ... RECORD file not found. Hint:
+  The package was installed by debian`. The backend needs newer copies
+  of a few libraries apt already installed (`typing_extensions`, `h11`),
+  and pip can't remove apt's copies. The flag makes it install its own
+  copies beside them instead.
+
+Everything goes into `/usr/local/lib/python3.X/dist-packages/`. apt's
+packages stay installed and untouched, but the `/usr/local` copies take
+precedence, which is fine on a droplet dedicated to this app. The
+`Running pip as the 'root' user` warning at the end is expected.
+
+On older systems (Ubuntu 22.04, Debian 11) neither flag is needed:
+
+```bash
+python3 -m pip install -r /root/life-bio/backend/requirements.txt
+```
+
+Check it worked:
 
 ```bash
 python3 -c "import fastapi, uvicorn, httpx, dotenv, pydantic; print('pydantic', pydantic.VERSION)"
@@ -160,23 +178,14 @@ python3 -c "import fastapi, uvicorn, httpx, dotenv, pydantic; print('pydantic', 
 
 It must print pydantic 2.x.
 
-### 2.5 Service user
-
-v1 already created this user. The command only creates it if it is
-missing:
+### 2.5 The `.env` file
 
 ```bash
-id lifebio || sudo useradd -r -s /usr/sbin/nologin lifebio
-```
-
-### 2.6 The `.env` file
-
-```bash
-sudo cp /opt/life-bio/backend/.env.example /opt/life-bio/backend/.env
+cp /root/life-bio/backend/.env.example /root/life-bio/backend/.env
 ```
 
 ```bash
-sudo nano /opt/life-bio/backend/.env
+nano /root/life-bio/backend/.env
 ```
 
 | Variable | Value |
@@ -190,30 +199,24 @@ sudo nano /opt/life-bio/backend/.env
 
 Leave the other values at their defaults.
 
-The service user must own the file. The backend reads `.env` itself
-while running as `lifebio`, so a root-owned `600` file stops it at
-startup with `PermissionError`:
+Then make it readable by root only:
 
 ```bash
-sudo chown lifebio:lifebio /opt/life-bio/backend/.env
+chmod 600 /root/life-bio/backend/.env
 ```
+
+### 2.6 Check it starts, before systemd
 
 ```bash
-sudo chmod 600 /opt/life-bio/backend/.env
+cd /root/life-bio && python3 -c "import backend.main; print('backend imports OK')"
 ```
 
-### 2.7 Check it starts, before systemd
-
-```bash
-cd /opt/life-bio && sudo -u lifebio python3 -c "import backend.main; print('backend imports OK')"
-```
-
-### 2.8 The systemd unit
+### 2.7 The systemd unit
 
 This replaces v1's unit file of the same name:
 
 ```bash
-sudo tee /etc/systemd/system/life-bio-api.service > /dev/null <<'EOF'
+tee /etc/systemd/system/life-bio-api.service > /dev/null <<'EOF'
 [Unit]
 Description=Life Bio API
 After=network-online.target
@@ -221,10 +224,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=lifebio
-Group=lifebio
-# The backend is a package (relative imports): run it from /opt/life-bio.
-WorkingDirectory=/opt/life-bio
+User=root
+Group=root
+# The backend is a package (relative imports): run it from /root/life-bio.
+WorkingDirectory=/root/life-bio
 # No EnvironmentFile: the backend loads backend/.env itself, so the service
 # and the scripts in part 4 read the same file with the same parser.
 ExecStart=/usr/bin/python3 -m uvicorn backend.main:app --host 127.0.0.1 --port 8787
@@ -241,14 +244,14 @@ If the `python3` you checked in 2.2 is not `/usr/bin/python3` (check
 with `command -v python3`), put that path in `ExecStart`.
 
 ```bash
-sudo systemctl daemon-reload
+systemctl daemon-reload
 ```
 
 ```bash
-sudo systemctl enable --now life-bio-api
+systemctl enable --now life-bio-api
 ```
 
-### 2.9 Check the backend
+### 2.8 Check the backend
 
 ```bash
 curl -s http://127.0.0.1:8787/health
@@ -292,6 +295,18 @@ must be `403 ACCESS_DENIED`:
 curl -i "https://SITE/api.php?path=/v1/bootstrap"
 ```
 
+### 3.1 Smoke test everything
+
+`backend/scripts/smoke_test.py` checks the backend, both API keys, the
+access gate and the app shell, without writing anything. On the droplet:
+
+```bash
+python3 /root/life-bio/backend/scripts/smoke_test.py https://SITE ACCESS_TOKEN
+```
+
+Leave off the two arguments to check the backend alone. Every line
+should say `PASS`.
+
 ---
 
 ## 4. Turn the 8 v1 conversations into moments
@@ -326,7 +341,7 @@ each one it prints the draft and how many quotes the extractor produced,
 kept and dropped:
 
 ```bash
-cd /opt/life-bio && sudo -u lifebio python3 backend/scripts/reseed_v2.py
+cd /root/life-bio && python3 backend/scripts/reseed_v2.py
 ```
 
 At each session, answer `c` to commit, `r` to re-extract, `s` to skip or
@@ -337,22 +352,21 @@ At each session, answer `c` to commit, `r` to re-extract, `s` to skip or
 ## 5. Updating later
 
 ```bash
-cd ~/v2lifebio && git pull
+cd /root/v2lifebio && git pull
 ```
 
 ```bash
-sudo rsync -a --delete --exclude '.env' --exclude '__pycache__' ~/v2lifebio/backend/ /opt/life-bio/backend/
+rsync -a --delete --exclude '.env' --exclude '__pycache__' /root/v2lifebio/backend/ /root/life-bio/backend/
 ```
 
 ```bash
-sudo python3 -m pip install -r /opt/life-bio/backend/requirements.txt
+python3 -m pip install --break-system-packages --ignore-installed -r /root/life-bio/backend/requirements.txt
 ```
 
-Add `--break-system-packages` to that last command if your system needs
-it (see 2.4). Then restart:
+On Ubuntu 22.04 or Debian 11, drop both flags (see 2.4). Then restart:
 
 ```bash
-sudo systemctl restart life-bio-api
+systemctl restart life-bio-api
 ```
 
 When an update changes `sql/002_views_and_rpcs.sql`, run that file again
@@ -364,10 +378,10 @@ in the SQL editor. New numbered SQL files run once, in order.
 
 | Symptom | Cause and fix |
 |---|---|
-| Service exits at start; the journal shows `PermissionError` on `.env` | The service user can't read `.env`. Redo the `chown` in 2.6. |
-| `ModuleNotFoundError: No module named 'backend'` | `WorkingDirectory` must be `/opt/life-bio`, not `/opt/life-bio/backend`. |
+| pip says `externally-managed-environment`, or `Cannot uninstall ... installed by debian` | Use the 2.4 command with both `--break-system-packages` and `--ignore-installed`. |
+| `ModuleNotFoundError: No module named 'backend'` | `WorkingDirectory` must be `/root/life-bio`, not `/root/life-bio/backend`. |
 | `ModuleNotFoundError` for fastapi, uvicorn and so on | The packages went to a different Python. Repeat 2.4 with the same `python3` that `ExecStart` uses. |
-| `address already in use` on port 8787 | v1 is still running. `sudo systemctl stop life-bio-api`, then start it again. |
+| `address already in use` on port 8787 | v1 is still running. `systemctl stop life-bio-api`, then start it again. |
 | Supabase `401` or `403` in the journal | Wrong `SUPABASE_URL` or `SUPABASE_SECRET_KEY`. Copy them again from the v1 `.env`. |
 | `/v1/*` answers `401` | The `X-Life-Bio-Service` header doesn't match `BACKEND_SHARED_SECRET`, so `api-config.php` and `.env` disagree. |
 | The app says Access Denied | The URL has no `?token=`, or a wrong one. |
