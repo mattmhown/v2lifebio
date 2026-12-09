@@ -3736,14 +3736,7 @@ fieldset.field {
 
 @media (min-width: 900px) {
   .macro-grid {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-
-  .macro-card:first-child {
-    grid-column: auto;
-    flex-direction: column;
-    align-items: flex-start;
-    min-height: 0;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
