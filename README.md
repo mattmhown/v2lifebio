@@ -73,7 +73,8 @@ sql/
   002_views_and_rpcs.sql     4 views + 5 RPCs (hybrid FTS+trigram search)
   003_seed_eras_and_arcs.sql 10 eras + 6 core arcs (deterministic UUIDs)
   004_updated_at_and_open_era.sql  updated_at triggers, open-ended latest era
-  verify_phase1.sql          acceptance tests A1–A13
+  005_import_legacy_transcripts.sql  v1 raw transcripts → v2 sessions (saved)
+  verify_phase1.sql          acceptance tests A1–A13 (scratch DB only)
 backend/
   config.py                  env-driven Settings (no CATEGORIES enum)
   db.py                      hardened PostgREST transport (httpx[http2])
@@ -113,6 +114,10 @@ tests/                       pytest: dossier ceiling, anchors, extraction
 
 ## Deployment
 
+Step-by-step instructions, including the state of the live project and
+how to turn the imported v1 conversations into moments, are in
+[SETUP.md](SETUP.md). This section is the short version.
+
 ### 1. Supabase
 
 On a project that still holds the v1 schema, first run
@@ -126,27 +131,40 @@ Run the SQL files in order in the Supabase SQL editor:
 2. `sql/002_views_and_rpcs.sql`
 3. `sql/003_seed_eras_and_arcs.sql`
 4. `sql/004_updated_at_and_open_era.sql`
-5. `sql/verify_phase1.sql` (acceptance checks; expect all PASS)
+5. `sql/005_import_legacy_transcripts.sql` (copies the 8 committed v1
+   raw transcripts into `sessions` as `saved`; skips any already there)
+
+`sql/verify_phase1.sql` holds the acceptance checks (expect all PASS).
+Run it on a scratch project or a local Postgres, never on the live
+archive: it writes test rows and changes era states while it runs.
 
 Upgrading a database that already ran 001–003: re-run
 `sql/002_views_and_rpcs.sql` (every statement is `create or replace`),
-then run `sql/004_updated_at_and_open_era.sql`. Both are safe to re-run.
+then run `sql/004_updated_at_and_open_era.sql`. 002–005 are all safe to
+re-run.
 
-Then run `backend/scripts/reseed_v2.py` once to replay the 8 committed
-legacy sessions chronologically with an interactive
+Then process the 8 imported sessions oldest first, either in the app
+(Extract session → review → Save to archive) or with
+`backend/scripts/reseed_v2.py`, an interactive
 extract → review → commit loop (requires `SUPABASE_URL`,
 `SUPABASE_SECRET_KEY`, `ASSEMBLYAI_API_KEY` in `backend/.env`).
 
 ### 2. FastAPI droplet service
 
+System Python 3.10+, no virtualenv:
+
 ```
-sudo useradd -r -s /usr/sbin/nologin lifebio
-sudo mkdir -p /opt/life-bio/backend
-sudo rsync -a backend/ /opt/life-bio/backend/
-cd /opt/life-bio/backend
-python3 -m venv venv
-venv/bin/pip install -r requirements.txt
-cp .env.example .env      # fill in real values; chmod 600 .env
+id lifebio || sudo useradd -r -s /usr/sbin/nologin lifebio
+sudo mkdir -p /opt/life-bio
+sudo rsync -a --exclude '.env' --exclude '__pycache__' backend/ /opt/life-bio/backend/
+sudo rsync -a data/ /opt/life-bio/data/
+sudo python3 -m pip install -r /opt/life-bio/backend/requirements.txt
+# Ubuntu 23.04+ / Debian 12+: add --break-system-packages to the line above
+sudo cp /opt/life-bio/backend/.env.example /opt/life-bio/backend/.env
+# fill in real values, then hand the file to the service user: the backend
+# reads it itself as lifebio, so a root-owned 600 file fails at startup
+sudo chown lifebio:lifebio /opt/life-bio/backend/.env
+sudo chmod 600 /opt/life-bio/backend/.env
 ```
 
 `/etc/systemd/system/life-bio-api.service` (based on the proven v1 unit):
@@ -163,8 +181,8 @@ User=lifebio
 Group=lifebio
 # The backend is a package (relative imports): run it from the repo root.
 WorkingDirectory=/opt/life-bio
-EnvironmentFile=/opt/life-bio/backend/.env
-ExecStart=/opt/life-bio/backend/venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8787
+# No EnvironmentFile: the backend loads backend/.env itself.
+ExecStart=/usr/bin/python3 -m uvicorn backend.main:app --host 127.0.0.1 --port 8787
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=20
