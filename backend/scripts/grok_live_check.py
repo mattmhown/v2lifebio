@@ -107,7 +107,7 @@ def compact(event: dict) -> dict:
                 session["tools"] = [t.get("name", t.get("type")) for t in session["tools"] or []]
             out[key] = session
         elif isinstance(value, str) and len(value) > 400:
-            out[key] = value[:400] + "…"
+            out[key] = value[:400] + "..."
         else:
             out[key] = value
     return out
