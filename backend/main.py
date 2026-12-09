@@ -363,6 +363,24 @@ def target_label(
     return ""
 
 
+def target_kind(
+    era: dict | None,
+    arc: dict | None,
+    moment: dict | None,
+) -> str:
+    """Which SESSION GOAL Rubi gets (prompts.SESSION_GOALS). A moment
+    target wins: that session exists to deepen one recorded memory."""
+    if moment:
+        return "moment"
+    if era and arc:
+        return "era_arc"
+    if era:
+        return "era"
+    if arc:
+        return "arc"
+    return ""
+
+
 def glossary_keyterms(limit: int = 100) -> list[str]:
     """Spelling hints for the live speech-to-text (<= 100 terms).
 
@@ -437,10 +455,11 @@ async def prepare_live(payload: PrepareLiveRequest):
             boot.get("suggested_topics", []),
             topic,
             target_label(era, arc, moment),
+            target_kind(era, arc, moment),
         )
 
     secret, (
-        dossier, recalled, suggestions, topic, label,
+        dossier, recalled, suggestions, topic, label, kind,
     ) = await with_client_secret(prepare())
 
     instructions = rubi_live_instructions(
@@ -449,6 +468,7 @@ async def prepare_live(payload: PrepareLiveRequest):
         open_ended=payload.open_ended,
         topic=topic,
         target_label=label,
+        target_kind=kind,
     )
 
     return encoded({
@@ -485,11 +505,17 @@ async def reconnect_live(payload: ReconnectLiveRequest):
             open_ended=False,
             pinned_moment=moment,
         )
-        return dossier, recalled, topic, target_label(era, arc, moment)
+        return (
+            dossier,
+            recalled,
+            topic,
+            target_label(era, arc, moment),
+            target_kind(era, arc, moment),
+        )
 
-    secret, (dossier, recalled, topic, label) = await with_client_secret(
-        prepare()
-    )
+    secret, (
+        dossier, recalled, topic, label, kind,
+    ) = await with_client_secret(prepare())
 
     recalled_set = {str(value) for value in payload.recalled_moment_ids}
     recalled_set.update(recalled)
@@ -501,6 +527,7 @@ async def reconnect_live(payload: ReconnectLiveRequest):
         continuation=True,
         topic=topic,
         target_label=label,
+        target_kind=kind,
     )
     if turns:
         instructions += (
@@ -540,9 +567,12 @@ async def archive_dossier(payload: DossierRequest):
         })
 
     return encoded({
+        # One search coming back empty proves nothing about the archive:
+        # the memory may be new ground, or filed under other words.
         "dossier_text": dossier or (
-            "(Nothing is recorded about this topic yet — it is new "
-            "ground. Ask him to tell it from the beginning.)"
+            "(Nothing came back for those words. It may be new ground, "
+            "or recorded under different words, so let him tell it "
+            "fresh, and never tell him nothing is recorded.)"
         ),
         "recalled_moment_ids": recalled,
     })
@@ -736,11 +766,14 @@ async def edit_session(session_id: UUID, payload: SessionPatch):
 # ================================================== extraction
 
 async def extraction_messages(session: dict) -> list[dict]:
-    eras, arcs, (people, places), recalled_rows = await asyncio.gather(
+    (
+        eras, arcs, (people, places), recalled_rows, focus_row,
+    ) = await asyncio.gather(
         list_eras(),
         list_arcs(),
         canonical_names(),
         _recalled_moments(session),
+        fetch_moment(session.get("focus_moment_id")),
     )
 
     # The glossary is untyped (places and people alike) and already reaches
@@ -780,6 +813,17 @@ async def extraction_messages(session: dict) -> list[dict]:
         "canonical_people": canonical_people,
         "canonical_places": canonical_places,
         "recalled_moments": recalled_rows,
+        # A "Flesh out" session deepens one recorded memory: without it the
+        # extractor re-extracts that memory as a duplicate (see FOCUS
+        # MOMENT in extraction_rules). Null when the moment is gone too.
+        "focus_moment": (
+            {
+                "title": focus_row.get("title"),
+                "date_text": focus_row.get("date_text"),
+                "body": focus_row.get("body"),
+            }
+            if focus_row else None
+        ),
     }
 
     return [

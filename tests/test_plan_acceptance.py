@@ -236,7 +236,9 @@ def test_archive_dossier_resolves_the_titles_rubi_can_see(client):
     assert sent[0]["p_arc_id"] == ARC_ID
 
 
-def test_archive_dossier_says_when_a_topic_is_new_ground(client):
+def test_archive_dossier_never_claims_a_topic_is_unrecorded(client):
+    """One empty search says nothing about the archive as a whole: the
+    memory may be new ground or filed under other words (v1 rule)."""
     use_transport(route_handler())
 
     body = client.post(
@@ -245,7 +247,10 @@ def test_archive_dossier_says_when_a_topic_is_new_ground(client):
         json={"topic": "the fishing trip nobody recorded"},
     ).json()
 
-    assert "Nothing is recorded about this topic yet" in body["dossier_text"]
+    text = body["dossier_text"]
+    assert "Nothing came back for those words" in text
+    assert "new ground" in text and "different words" in text
+    assert "Nothing is recorded" not in text
     assert body["recalled_moment_ids"] == []
 
 
