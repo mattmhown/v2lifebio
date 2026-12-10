@@ -202,7 +202,6 @@ h1 {
 
 .section-heading h2,
 .form-section-heading h2,
-.progress-overview h2,
 .picker-head h2 {
   font-family: var(--font-serif);
   font-size: 1.375rem;
@@ -2329,83 +2328,8 @@ h1 {
 }
 
 /* --------------------------------------------------------------------------
-   17. Atlas — overview ribbon, era chapters, themes
+   17. Atlas — era chapters, themes
    -------------------------------------------------------------------------- */
-
-.progress-overview {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 22px 18px;
-}
-
-.atlas-ribbon {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 10px;
-}
-
-.atlas-stage {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 14px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.02);
-  border: 1px solid var(--border-hairline);
-}
-
-.atlas-stage strong {
-  display: block;
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.atlas-stage span {
-  display: block;
-  margin-top: 2px;
-  font-size: 0.78125rem;
-  color: var(--text-tertiary);
-}
-
-.stage-node {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  flex: none;
-  margin-top: 2px;
-  border-radius: 50%;
-  background: var(--bg-obsidian);
-  border: 1.5px solid var(--border-hairline);
-  color: transparent;
-}
-
-.stage-node .cue-icon {
-  width: 12px;
-  height: 12px;
-}
-
-.atlas-stage.complete .stage-node {
-  border-color: var(--sage);
-  color: var(--sage);
-}
-
-.atlas-stage.current .stage-node {
-  border-color: var(--brass);
-  background: radial-gradient(
-    circle,
-    var(--brass) 0%,
-    var(--brass) 34%,
-    transparent 40%
-  );
-}
-
-.atlas-stage.pending {
-  opacity: 0.75;
-}
 
 .atlas-era-list {
   display: flex;
@@ -3192,31 +3116,23 @@ fieldset.field {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  overflow-x: hidden;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 16px 18px calc(96px + env(safe-area-inset-bottom));
+  padding: 16px 18px 20px;
 }
 
+/* The sheet's action bar: the last child of .modal, outside .modal-scroll,
+   so it always sits on the sheet's bottom edge (above the home indicator). */
 .sheet-footer {
-  position: sticky;
-  bottom: env(safe-area-inset-bottom);
-  z-index: 5;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin: 0 -18px;
-  padding: 12px 18px;
+  flex: none;
+  padding: 12px 18px calc(12px + env(safe-area-inset-bottom));
   background: var(--surface-2);
   border-top: 1px solid var(--border-hairline);
-}
-
-.focus-sheet-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: none;
-  padding: 0 18px 14px;
 }
 
 .focus-sheet-actions .btn {
@@ -3324,7 +3240,8 @@ fieldset.field {
   font-size: 0.6875rem;
   letter-spacing: 0.05em;
   color: var(--text-secondary);
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .tag-mineral {
@@ -3406,20 +3323,22 @@ fieldset.field {
 }
 
 .entry-actions {
-  position: sticky;
-  bottom: env(safe-area-inset-bottom);
-  z-index: 5;
   display: flex;
-  flex-wrap: wrap;
   gap: 10px;
-  margin: 0 -18px;
-  padding: 12px 18px;
+  flex: none;
+  padding: 12px 18px calc(12px + env(safe-area-inset-bottom));
   background: var(--surface-2);
   border-top: 1px solid var(--border-hairline);
 }
 
 .entry-actions .btn {
   flex: 1 1 auto;
+}
+
+.entry-secondary-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .entry-delete {
@@ -3432,10 +3351,6 @@ fieldset.field {
   font-size: 0.875rem;
   font-weight: 600;
   color: var(--crimson);
-}
-
-.entry-actions .entry-delete {
-  margin-top: 4px;
 }
 
 .entry-delete .cue-icon {
@@ -3694,10 +3609,6 @@ fieldset.field {
     align-items: start;
   }
 
-  .atlas-ribbon {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
   .modal-backdrop {
     align-items: center;
     padding: 24px;
@@ -3757,66 +3668,12 @@ fieldset.field {
 
 /* ==========================================================================
    26. v2 River Model additions
-   Only what v1 had no element for: lobby suggestion cards and target panel,
-   Rubi's live caption, the headphones barge-in row, the Era × Arc matrix
-   and the turning-point pill. Everything else reuses the v1 rules above.
+   Only what v1 had no element for: the lobby target panel, Rubi's live
+   caption, the Era × Arc matrix and the turning-point pill. Everything else
+   reuses the v1 rules above.
    ========================================================================== */
 
 /* Smart Topic Lobby ------------------------------------------------------ */
-
-.suggestion-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.suggestion-card {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 14px;
-  text-align: left;
-  border-radius: 18px;
-  background: var(--surface-1);
-  border: 1px solid var(--border-hairline);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
-    0 4px 14px rgba(0, 0, 0, 0.32);
-  transition: border-color 140ms ease, background 140ms ease;
-}
-
-.suggestion-card:first-of-type {
-  border-color: var(--border-brass);
-  background: linear-gradient(
-    180deg,
-    rgba(216, 177, 120, 0.09) 0%,
-    rgba(216, 177, 120, 0.03) 100%
-  ), var(--surface-1);
-}
-
-.suggestion-copy {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.suggestion-copy strong {
-  font-size: 0.96875rem;
-  font-weight: 600;
-  line-height: 1.35;
-}
-
-.suggestion-copy span {
-  font-size: 0.8125rem;
-  line-height: 1.45;
-  color: var(--text-tertiary);
-}
-
-.suggestion-cue {
-  color: var(--brass);
-}
 
 .topic-config {
   padding: 0;
@@ -3828,32 +3685,7 @@ fieldset.field {
   gap: 12px;
 }
 
-.target-toggle {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 52px;
-  padding: 10px 14px;
-  text-align: left;
-  border-radius: 16px;
-  background: var(--surface-1);
-  border: 1px solid var(--border-hairline);
-}
-
-.target-toggle-copy {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.target-toggle-copy strong {
-  font-size: 0.9375rem;
-  font-weight: 600;
-}
-
-.target-toggle-copy span {
+.target-summary {
   overflow: hidden;
   font-size: 0.8125rem;
   color: var(--brass);
@@ -4061,8 +3893,6 @@ fieldset.field {
 }
 
 @media (min-width: 769px) {
-  .suggestion-card:hover,
-  .target-toggle:hover,
   .matrix-cell:hover {
     border-color: var(--border-brass);
   }

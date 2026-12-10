@@ -322,7 +322,8 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   await page.waitForSelector('.page-heading h1');
   check('home renders', (await page.textContent('.page-heading h1')).includes('Life Story'));
   check('greeting uses owner first name', /Good (morning|afternoon|evening), Matt$/.test((await page.textContent('.page-heading .eyebrow')).trim()));
-  check('hero shows top suggestion', (await page.textContent('.invitation-hero h2')).includes('Sketch Ages 10–15'));
+  check('hero shows no suggestion', (await page.textContent('.invitation-hero h2')).includes('Your foundation is in place.'));
+  check('hero has no Record button', !(await page.isVisible('.invitation-hero button:has-text("Record")')));
   check('hero archive line', /6 eras · 3 sketched · 3 of 6 core arcs/.test((await page.textContent('.hero-archive-line')).replace(/\s+/g, ' ')));
   check('era timeline count', (await page.$$('.era-timeline-item')).length === 6);
   check('arcs grid shows 7 arcs', (await page.$$('.macro-card')).length === 7);
@@ -331,10 +332,20 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   await fitsViewport(page, '01-home');
   await page.screenshot({ path: `${SHOTS}/01-home.png`, fullPage: true });
 
+  // A sheet's action bar sits on the sheet's bottom edge (outside the scroll).
+  const barAtBottom = (selector) => page.evaluate((sel) => {
+    const modal = [...document.querySelectorAll('.modal')].pop();
+    const bar = modal && modal.querySelector(sel);
+    return Boolean(bar) && bar.parentElement === modal &&
+      Math.abs(bar.getBoundingClientRect().bottom - modal.getBoundingClientRect().bottom) <= 1;
+  }, selector);
+
   // Core arc sheet: no edit for core arcs (plan 5.3 edits storylines only)
   await page.click('.macro-card >> nth=0');
   await page.waitForSelector('.modal');
   check('core arc sheet has no Edit arc', !(await page.$('.modal [aria-label="Edit arc"]')));
+  check('arc sheet: Interview on the bottom bar, no Record button',
+    (await barAtBottom('.sheet-footer')) && !(await page.isVisible('.modal button:has-text("Record")')));
   await page.keyboard.press('Escape');
   await wait(150);
   await page.click('.macro-card >> nth=6');
@@ -353,10 +364,24 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   await page.waitForSelector('.modal-large .entry-view-body');
   check('moment detail dates the verification', (await page.textContent('.modal-large')).includes('Verified at save · Turn 2'));
   check('moment detail has no invented YEARS row', !(await page.textContent('.modal-large .entry-detail-grid')).includes('YEARS'));
+  check('moment sheet: action bar at the bottom, no Record button',
+    (await barAtBottom('.entry-actions')) && !(await page.isVisible('.modal-large button:has-text("Record")')));
+  // The real 64-character era title must wrap, not push the sheet sideways.
+  await page.evaluate(() => {
+    window.__vm().moment.eras = [{ id: 'long', title: 'Ages 18–23: Apprenticeship, Electrician Work, and Early Business', start_year: 2006, end_year: 2011 }];
+  });
+  await wait(100);
+  const sideways = await page.evaluate(() => {
+    const scroll = document.querySelector('.modal-large .modal-scroll');
+    const tag = scroll.querySelector('.tag');
+    return { scroll: scroll.scrollWidth - scroll.clientWidth, tag: tag.getBoundingClientRect().right - scroll.getBoundingClientRect().right };
+  });
+  check('moment sheet fits its width with a long era title', sideways.scroll === 0 && sideways.tag <= 0, JSON.stringify(sideways));
   await fitsViewport(page, '02-moment');
   await page.screenshot({ path: `${SHOTS}/02-moment.png` });
   await page.click('.modal-large .entry-actions .btn-titanium:has-text("Edit")');
   await page.waitForSelector('text=Correct the archive');
+  check('moment editor: Save bar at the bottom', await barAtBottom('.sheet-footer'));
   await page.click('.modal-large .toggle-row');
   await page.click('button:has-text("Save moment")');
   await wait(300);
@@ -390,12 +415,14 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   check('matrix rows x cols', (await page.$$('.era-arc-matrix tbody tr')).length === 6 &&
     (await page.$$('.era-arc-matrix thead th')).length === 7);
   check('matrix filled cells', (await page.$$('.matrix-cell.filled')).length === 4);
-  check('ribbon counts', (await page.textContent('.atlas-ribbon')).includes('3 of 6 sketched') &&
-    (await page.textContent('.atlas-ribbon')).includes('3 of 6 explored'));
+  check('atlas has no overview card or Continue suggestion',
+    !(await page.$('.progress-overview')) && !(await page.isVisible('button:has-text("Continue:")')));
   check('storyline section lists storyline arc', (await page.textContent('body')).includes('The band years'));
   await fitsViewport(page, '04-atlas');
   await page.screenshot({ path: `${SHOTS}/04-atlas.png`, fullPage: true });
   await page.click('button:has-text("New storyline")');
+  await page.waitForSelector('.modal .sheet-footer');
+  check('arc editor: Save bar at the bottom', await barAtBottom('.sheet-footer'));
   await page.fill('.modal input[placeholder="The band years"]', 'Footy club');
   await page.click('button:has-text("Save arc")');
   await wait(300);
@@ -405,7 +432,9 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   // Matrix cell -> Live lobby preselected
   await page.click(`.era-arc-matrix tbody tr:nth-child(3) .matrix-cell >> nth=1`);
   await page.waitForSelector('.focus-picker');
-  const cellTargets = await page.textContent('.target-toggle-copy span');
+  const cellTargets = await page.textContent('.target-summary');
+  check('matrix cell opens the era list with its era selected',
+    Boolean(await page.$('.segment-key.active:has-text("Era")')) && Boolean(await page.$('.era-select-row.selected')));
   check('matrix cell sends targets only, no hand-written topic',
     (await page.inputValue('.topic-config input')) === '' &&
     cellTargets.includes('Ages 10–15') && cellTargets.includes('Friendships'), cellTargets);
@@ -414,19 +443,29 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
 
   // ------------------------------------------------------- live flow
   await page.click('.mobile-dock button:has-text("Live")');
-  await page.waitForSelector('.suggestion-card');
-  check('lobby shows suggestions', (await page.$$('.suggestion-card')).length === 3);
+  await page.waitForSelector('.focus-picker');
+  check('lobby shows no suggestions, intro or trust strip',
+    !(await page.$('.suggestion-card')) && !(await page.$('.focus-picker-intro')) && !(await page.$('.trust-strip')));
+  check('lobby Era / Arc / Moment buttons visible, none selected, no list open',
+    (await page.$$('.target-panel .segment-key')).length === 3 && !(await page.$('.target-panel .segment-key.active')) &&
+    !(await page.$('.era-select-row')) && !(await page.$('.theme-select-row')));
   check('lobby CTA open-ended', (await page.textContent('.focus-start .btn-hero')).includes('Start open-ended with Rubi'));
   await fitsViewport(page, '06-lobby');
   await page.screenshot({ path: `${SHOTS}/06-lobby.png`, fullPage: true });
 
-  await page.click('.suggestion-card >> nth=1');
+  await page.click('.target-panel .segment-key:has-text("Era")');
+  await page.click('.era-select-row:has-text("Ages 18–23")');
+  await page.click('.target-panel .segment-key:has-text("Arc")');
+  check('tapping a second button switches lists', Boolean(await page.$('.theme-select-row')) && !(await page.$('.era-select-row')));
+  await page.click('.theme-select-row:has-text("Friendships")');
+  check('lobby CTA targeted', (await page.textContent('.focus-start .btn-hero')).includes('Start interview'));
+  await page.click('.focus-start .btn-hero');
   await page.waitForSelector('.capture-shell');
   await page.waitForFunction(() => window.__ws.length === 1 && window.__ws[0].sent.some((m) => m.type === 'response.create'));
   const prep = log.find((e) => e.path === '/v1/sessions/prepare-live');
-  check('card sends targets, not its title, as the topic', prep.body.era_id === E(5) && prep.body.arc_id === A(2) &&
+  check('era + arc buttons send targets, no hand-written topic', prep.body.era_id === E(5) && prep.body.arc_id === A(2) &&
     prep.body.open_ended === false && prep.body.topic_directive === '', JSON.stringify(prep.body));
-  check('card title still shown on the console', (await page.textContent('.capture-shell')).includes('Explore Friendships'));
+  check('chosen target shown on the console', (await page.textContent('.capture-shell')).includes('Friendships'));
   const ws1 = await page.evaluate(() => ({ url: window.__ws[0].url, protocols: window.__ws[0].protocols, first: window.__ws[0].sent[0] }));
   check('grok socket url + subprotocol', ws1.url.startsWith('wss://api.x.ai/v1/realtime?model=grok-voice-3.0') &&
     ws1.protocols[0] === 'xai-client-secret.xai-ephemeral');
@@ -710,7 +749,8 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   check('Record is hidden from the phone dock', !(await page.isVisible('.mobile-dock button:has-text("Record")')));
   await page.evaluate(() => window.__vm().setView('record'));
   await page.waitForSelector('.focus-picker');
-  check('record lobby shows suggestions (plan 6.3)', (await page.$$('.suggestion-card')).length === 3);
+  check('record lobby shows no suggestions but keeps its intro and trust strip',
+    !(await page.$('.suggestion-card')) && Boolean(await page.$('.focus-picker-intro')) && Boolean(await page.$('.trust-strip')));
   check('record lobby CTA', (await page.textContent('.focus-start .btn-hero')).includes('Start recording'));
   await page.fill('.topic-config input', 'The first car');
   await page.click('.focus-start .btn-hero');
@@ -750,14 +790,18 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     finishRecord.body.transcript.map((t) => t.text).join('|') === 'It was a red Commodore.|Bought it from Dad.|last words before the end',
     finishRecord.body.transcript.map((t) => t.text).join('|'));
 
-  // ---------------------------------------- one tap from the Home hero
+  // ------------------------------------- Home hero opens the Live lobby
   await page.click('.icon-button[aria-label="Close summary"]');
   await page.click('.mobile-dock button:has-text("Story")');
-  await page.click('.invitation-hero button:has-text("Begin with Rubi")');
+  await page.click('.invitation-hero button:has-text("Talk with Rubi")');
+  await page.waitForSelector('.focus-picker');
+  check('hero Talk with Rubi opens the Live lobby, open-ended by default',
+    (await page.textContent('.focus-start .btn-hero')).includes('Start open-ended with Rubi'));
+  await page.click('.focus-start .btn-hero');
   await page.waitForFunction(() => window.__ws.length === 4 && window.__ws[3].sent.some((m) => m.type === 'response.create'));
   const heroPrep = log.filter((e) => e.path === '/v1/sessions/prepare-live').pop();
-  check('hero card launches the session in one tap (plan 4.2 Path A)', heroPrep.body.era_id === E(3) &&
-    heroPrep.body.topic_directive === '' && heroPrep.body.open_ended === false, JSON.stringify(heroPrep.body));
+  check('nothing chosen starts open-ended', heroPrep.body.open_ended === true && heroPrep.body.era_id === null &&
+    heroPrep.body.topic_directive === '', JSON.stringify(heroPrep.body));
   const finishesBefore = log.filter((e) => e.path === '/v1/sessions/finish').length;
   await page.click('button:has-text("Finish & save")');
   await page.waitForSelector('.focus-picker');
