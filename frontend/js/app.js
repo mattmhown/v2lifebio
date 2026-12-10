@@ -17,7 +17,7 @@ import {
 import { GrokLive } from './grok-live.js';
 import { AaiRecorder } from './aai-record.js';
 
-const BUILD_ID = '2026-12-10a-v2-river';
+const BUILD_ID = '2026-12-10b-v2-river';
 const SUMMARY_POLL_LIMIT = 360000;
 const DEFAULT_SESSION_SECONDS = 600;
 const RECONNECT_TURNS = 8;

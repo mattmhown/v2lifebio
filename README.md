@@ -278,7 +278,7 @@ this tree. Confirm none of the following exist before go-live:
       permissions 600
 - [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
       without `token=` returns `403 ACCESS_DENIED`
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-10a-v2-river`) and
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-10b-v2-river`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key
