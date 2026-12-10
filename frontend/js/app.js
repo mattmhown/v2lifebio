@@ -55,6 +55,37 @@ const orderedYears = (start, end) => (
 const isUuid = (value) => UUID_PATTERN.test(String(value || ''));
 
 /*
+ * One soft bell (about a second), synthesised on the session's own
+ * AudioContext: no file to cache, and it plays through the same output as
+ * Rubi, so the browser's echo cancellation treats it the same way.
+ */
+function playChime(context) {
+  if (!context || context.state !== 'running') return;
+  const now = context.currentTime;
+  const gain = context.createGain();
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.2, now + 0.01);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.2);
+  gain.connect(context.destination);
+
+  // A fundamental and a quieter inharmonic partial read as a bell.
+  for (const [frequency, level] of [[880, 1], [2420, 0.35]]) {
+    const partial = context.createGain();
+    partial.gain.value = level;
+    const tone = context.createOscillator();
+    tone.type = 'sine';
+    tone.frequency.value = frequency;
+    tone.connect(partial).connect(gain);
+    tone.start(now);
+    tone.stop(now + 1.25);
+    tone.onended = () => {
+      try { tone.disconnect(); partial.disconnect(); } catch {}
+    };
+  }
+  setTimeout(() => { try { gain.disconnect(); } catch {} }, 1400);
+}
+
+/*
  * Live only: consecutive owner rows with nothing from Rubi between them are
  * one turn. Server VAD can end his turn at a pause and open a new item when
  * he carries on; the new transcript may repeat the first part (session
@@ -2364,13 +2395,15 @@ const app = Vue.createApp({
         ticks += 1;
         if (ticks % 15 === 0) this.persistMeta();
 
-        // 30 seconds out: tell the owner, and ask Rubi to help him reach a
-        // natural stopping point at her next turn instead of being cut off.
+        // 30 seconds out: a chime and a toast for the owner, and ask Rubi to
+        // help him reach a natural stopping point at her next turn instead
+        // of being cut off.
         if (capture.mode === 'live' && capture.remaining <= WRAP_UP_SECONDS &&
             capture.remaining > 0 && !capture.wrap_up_sent) {
           capture.wrap_up_sent = true;
           this.toast('About 30 seconds left. Rubi will help you wrap up.', 'info');
           engine?.live?.note(WRAP_UP_NOTE);
+          playChime(engine?.audio?.context);
         }
 
         if (capture.remaining <= 0 && !capture.finishing) {

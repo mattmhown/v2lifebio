@@ -294,7 +294,8 @@ Desktop (Chrome/Safari):
       check); talking over Rubi stops her playback and marks her turn
       `INTERRUPTED`; the mic is never held, on speaker or headphones
 - [ ] 10:00 timer warn at 2:00 and danger pulse at 0:30; at 0:30 a
-      "30 seconds left" toast shows and Rubi wraps up at her next turn;
+      bell chimes once, a "30 seconds left" toast shows and Rubi wraps up
+      at her next turn;
       auto-finish at 0
 - [ ] Simulate drop (kill network): console freezes timer, offers
       Reconnect & Continue / Finish & Save Now; both work; transcript
