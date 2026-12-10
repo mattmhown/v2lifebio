@@ -3621,6 +3621,12 @@ fieldset.field {
     border-radius: 26px;
   }
 
+  /* The action bar is the sheet's last child: round it with the sheet. */
+  .sheet-footer,
+  .entry-actions {
+    border-radius: 0 0 25px 25px;
+  }
+
   .sheet-handle {
     display: none;
   }

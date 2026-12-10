@@ -481,33 +481,30 @@ const FocusPicker = {
       <div class="target-panel">
         <div class="eyebrow">FOCUS ON AN ERA, ARC OR MOMENT · OPTIONAL</div>
 
-        <div class="segment-track" role="tablist">
+        <div class="segment-track" role="group" aria-label="Focus on">
           <button
             type="button"
-            role="tab"
             class="segment-key"
             :class="{ active: choice === 'era' }"
-            :aria-selected="choice === 'era' ? 'true' : 'false'"
+            :aria-expanded="choice === 'era' ? 'true' : 'false'"
             @click="pick('era')"
           >
             Era
           </button>
           <button
             type="button"
-            role="tab"
             class="segment-key"
             :class="{ active: choice === 'arc' }"
-            :aria-selected="choice === 'arc' ? 'true' : 'false'"
+            :aria-expanded="choice === 'arc' ? 'true' : 'false'"
             @click="pick('arc')"
           >
             Arc
           </button>
           <button
             type="button"
-            role="tab"
             class="segment-key"
             :class="{ active: choice === 'moment' }"
-            :aria-selected="choice === 'moment' ? 'true' : 'false'"
+            :aria-expanded="choice === 'moment' ? 'true' : 'false'"
             @click="pick('moment')"
           >
             Moment
