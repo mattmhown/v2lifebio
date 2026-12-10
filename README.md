@@ -278,7 +278,7 @@ this tree. Confirm none of the following exist before go-live:
       permissions 600
 - [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
       without `token=` returns `403 ACCESS_DENIED`
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-10a-v2-river`) and
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-10b-v2-river`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key
@@ -294,7 +294,8 @@ Desktop (Chrome/Safari):
       check); talking over Rubi stops her playback and marks her turn
       `INTERRUPTED`; the mic is never held, on speaker or headphones
 - [ ] 10:00 timer warn at 2:00 and danger pulse at 0:30; at 0:30 a
-      "30 seconds left" toast shows and Rubi wraps up at her next turn;
+      bell chimes once, a "30 seconds left" toast shows and Rubi wraps up
+      at her next turn;
       auto-finish at 0
 - [ ] Simulate drop (kill network): console freezes timer, offers
       Reconnect & Continue / Finish & Save Now; both work; transcript
