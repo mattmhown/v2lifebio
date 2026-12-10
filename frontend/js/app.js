@@ -17,10 +17,16 @@ import {
 import { GrokLive } from './grok-live.js';
 import { AaiRecorder } from './aai-record.js';
 
-const BUILD_ID = '2026-12-08c-v2-river';
+const BUILD_ID = '2026-12-10a-v2-river';
 const SUMMARY_POLL_LIMIT = 360000;
 const DEFAULT_SESSION_SECONDS = 600;
 const RECONNECT_TURNS = 8;
+const WRAP_UP_SECONDS = 30;
+const WRAP_UP_NOTE =
+  'About 30 seconds of this session are left. Do not cut him off or ' +
+  'mention the time. At your next turn, help him reach a natural stopping ' +
+  'point: reflect back in a sentence what he shared and say you will pick ' +
+  'it up next time.';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -47,6 +53,33 @@ const orderedYears = (start, end) => (
 );
 
 const isUuid = (value) => UUID_PATTERN.test(String(value || ''));
+
+/*
+ * Live only: consecutive owner rows with nothing from Rubi between them are
+ * one turn. Server VAD can end his turn at a pause and open a new item when
+ * he carries on; the new transcript may repeat the first part (session
+ * 835f213f) or continue it.
+ */
+function mergeUserRuns(turns) {
+  const key = (text) =>
+    String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const merged = [];
+  for (const turn of turns) {
+    const last = merged[merged.length - 1];
+    if (last && last.speaker === 'user' && turn.speaker === 'user') {
+      const before = key(last.text);
+      const after = key(turn.text);
+      let text;
+      if (after.startsWith(before)) text = turn.text;
+      else if (before.startsWith(after)) text = last.text;
+      else text = `${last.text} ${turn.text}`;
+      merged[merged.length - 1] = { ...last, text };
+      continue;
+    }
+    merged.push({ ...turn });
+  }
+  return merged;
+}
 
 const normaliseSpace = (value) => String(value || '').replace(/\s+/g, ' ').trim();
 
@@ -605,15 +638,12 @@ const CaptureConsole = {
     mode: { type: String, required: true },
     capture: { type: Object, required: true },
     timeLabel: { type: String, required: true },
-    bargeIn: { type: Boolean, default: true },
     recoveryOk: { type: Boolean, default: true },
   },
   emits: [
     'finish',
-    'interrupt',
     'resume-audio',
     'reconnect',
-    'toggle-barge-in',
   ],
 
   data() {
@@ -813,19 +843,6 @@ const CaptureConsole = {
         </div>
       </div>
 
-      <div v-if="mode === 'live' && capture.data" class="capture-options">
-        <label class="toggle-row">
-          <input
-            type="checkbox"
-            :checked="bargeIn"
-            @change="$emit('toggle-barge-in', $event.target.checked)"
-          >
-          <span class="toggle-track" aria-hidden="true"></span>
-          <span class="chip-icon" v-html="icon('headphones')"></span>
-          <span>Hands-free barge-in (headphones)</span>
-        </label>
-      </div>
-
       <footer class="capture-controls">
         <button
           v-if="capture.audio_resume_required && !dropped"
@@ -856,29 +873,6 @@ const CaptureConsole = {
                 @click="$emit('finish')"
               >
                 {{ capture.finishing ? 'Saving…' : 'Finish & save now' }}
-              </button>
-            </div>
-          </template>
-
-          <template v-else-if="mode === 'live' && capture.rubi_speaking">
-            <button
-              type="button"
-              class="btn btn-interrupt btn-hero"
-              :disabled="capture.finishing"
-              @click="$emit('interrupt')"
-            >
-              <span class="cue-icon" v-html="icon('stopSquare')"></span>
-              Interrupt Rubi
-            </button>
-
-            <div class="deck-row single">
-              <button
-                type="button"
-                class="btn btn-ghost deck-key"
-                :disabled="capture.finishing"
-                @click="$emit('finish')"
-              >
-                {{ capture.finishing ? 'Saving…' : 'Finish & save' }}
               </button>
             </div>
           </template>
@@ -1037,7 +1031,6 @@ const app = Vue.createApp({
       capture: null,
       timer: null,
       liveErrorTimer: null,
-      bargeIn: true,
 
       session: null,
       summaryDraft: null,
@@ -1302,8 +1295,6 @@ const app = Vue.createApp({
     this.iosDevice = /iphone|ipad|ipod/i.test(navigator.userAgent);
     this.installDismissed =
       localStorage.getItem('life-bio-install-dismissed') === '1';
-    // Default ON (assumes headphones): only an explicit '0' turns it off.
-    this.bargeIn = localStorage.getItem('life-bio-barge-in') !== '0';
 
     window.addEventListener('beforeinstallprompt', (event) => {
       event.preventDefault();
@@ -1919,6 +1910,7 @@ const app = Vue.createApp({
         data: null,
         rubi_speaking: false,
         audio_resume_required: false,
+        wrap_up_sent: false,
       };
     },
 
@@ -2051,7 +2043,6 @@ const app = Vue.createApp({
       return new GrokLive({
         prep,
         capture: audio,
-        bargeIn: this.bargeIn,
         handlers: {
           onUserPartial: (text) => {
             if (this.capture) this.capture.partial = text;
@@ -2067,7 +2058,7 @@ const app = Vue.createApp({
           onAssistantFinal: (text, { stopped, seq } = {}) => {
             this.appendTurn('assistant', text, { stopped_early: stopped, seq });
           },
-          onAssistantStopped: () => this.markLastAssistantStopped(),
+          onAssistantStopped: (seq) => this.markAssistantStopped(seq),
           onSpeaking: (speaking) => this.handleRubiSpeaking(speaking),
           onTurnBegin: () => this.reserveTurnSeq(),
           onToolCall: (args) => this.loadTopicContext(args),
@@ -2256,7 +2247,7 @@ const app = Vue.createApp({
             era_id: topic ? topic.era_id : capture.focus_era_id,
             arc_id: topic ? topic.arc_id : capture.focus_arc_id,
             recalled_moment_ids: capture.recalled_moment_ids.filter(isUuid),
-            recent_turns: capture.transcript.slice(-RECONNECT_TURNS).map((turn) => ({
+            recent_turns: mergeUserRuns(capture.transcript).slice(-RECONNECT_TURNS).map((turn) => ({
               speaker: turn.speaker,
               text: turn.text,
               stopped_early: Boolean(turn.stopped_early),
@@ -2286,6 +2277,7 @@ const app = Vue.createApp({
         capture.status = this.listeningStatus();
         capture.audio_resume_required = false;
         live.start({ greet: false });
+        if (capture.wrap_up_sent) live.note(WRAP_UP_NOTE);
         acquireWakeLock(() => Boolean(this.capture));
         this.startCountdown();
       } catch (error) {
@@ -2296,16 +2288,6 @@ const app = Vue.createApp({
         capture.status = `${error.message}. Your words are safe on this device.`;
         this.toast(error.message, 'error');
       }
-    },
-
-    interruptRubi() {
-      engine?.live?.interrupt();
-    },
-
-    toggleBargeIn(value) {
-      this.bargeIn = Boolean(value);
-      localStorage.setItem('life-bio-barge-in', this.bargeIn ? '1' : '0');
-      engine?.live?.setBargeIn(this.bargeIn);
     },
 
     handleAudioInterrupted(kind) {
@@ -2336,7 +2318,7 @@ const app = Vue.createApp({
         capture.audio_resume_required = false;
 
         if (capture.mode === 'live') {
-          current.live?.updateMic();
+          current.audio.open();
           const speaking = Boolean(current.live?.speaking);
           capture.statusKind = speaking ? 'speaking' : 'listening';
           capture.status = speaking ? 'Rubi is speaking…' : this.listeningStatus();
@@ -2381,6 +2363,15 @@ const app = Vue.createApp({
 
         ticks += 1;
         if (ticks % 15 === 0) this.persistMeta();
+
+        // 30 seconds out: tell the owner, and ask Rubi to help him reach a
+        // natural stopping point at her next turn instead of being cut off.
+        if (capture.mode === 'live' && capture.remaining <= WRAP_UP_SECONDS &&
+            capture.remaining > 0 && !capture.wrap_up_sent) {
+          capture.wrap_up_sent = true;
+          this.toast('About 30 seconds left. Rubi will help you wrap up.', 'info');
+          engine?.live?.note(WRAP_UP_NOTE);
+        }
 
         if (capture.remaining <= 0 && !capture.finishing) {
           capture.status = 'Time limit reached. Saving…';
@@ -2462,6 +2453,18 @@ const app = Vue.createApp({
       if (!capture || !clean) return null;
 
       const reserved = Number.isFinite(extra.seq) ? extra.seq : null;
+
+      // A later final for the same reserved slot replaces the row.
+      if (reserved !== null) {
+        const existing = capture.transcript.find((item) => item.seq === reserved);
+        if (existing) {
+          existing.text = clean;
+          existing.stopped_early = existing.stopped_early || Boolean(extra.stopped_early);
+          this.persistTurn(existing);
+          return existing;
+        }
+      }
+
       const turn = {
         seq: reserved === null ? capture.nextSeq++ : reserved,
         at: new Date().toISOString(),
@@ -2487,21 +2490,19 @@ const app = Vue.createApp({
       this.queueRecovery(() => recoveryStore.appendTurn(sessionId, turn));
     },
 
-    markLastAssistantStopped() {
+    markAssistantStopped(seq) {
       const capture = this.capture;
       if (!capture) return;
 
-      for (let index = capture.transcript.length - 1; index >= 0; index -= 1) {
-        const turn = capture.transcript[index];
-        if (turn.speaker !== 'assistant') continue;
-        if (!turn.stopped_early) {
-          turn.stopped_early = true;
-          const sessionId = capture.data?.session_id;
-          if (sessionId) {
-            this.queueRecovery(() => recoveryStore.markStopped(sessionId, turn.seq));
-          }
-        }
-        return;
+      const turn = capture.transcript.find(
+        (item) => item.seq === seq && item.speaker === 'assistant',
+      );
+      if (!turn || turn.stopped_early) return;
+
+      turn.stopped_early = true;
+      const sessionId = capture.data?.session_id;
+      if (sessionId) {
+        this.queueRecovery(() => recoveryStore.markStopped(sessionId, turn.seq));
       }
     },
 
@@ -2523,7 +2524,8 @@ const app = Vue.createApp({
       if (capture.partial.trim()) {
         const order = capture.partial_order;
         const extra = order === null ? {} : { order };
-        if (live && live.userSeq !== null) extra.seq = live.userSeq;
+        const openSeq = live ? live.openUserSeq() : null;
+        if (openSeq !== null) extra.seq = openSeq;
         this.appendTurn('user', capture.partial, extra);
       }
       capture.partial = '';
@@ -2771,7 +2773,10 @@ const app = Vue.createApp({
           // A session recovered days later still ended when he stopped
           // talking, not when the copy was saved.
           ended_at: source.ended_at || new Date().toISOString(),
-          transcript: source.transcript.map((turn) => ({
+          transcript: (source.mode === 'live'
+            ? mergeUserRuns(source.transcript)
+            : source.transcript
+          ).map((turn) => ({
             speaker: turn.speaker,
             text: turn.text,
             stopped_early: Boolean(turn.stopped_early),
