@@ -3,9 +3,10 @@
  *
  * run.js drives the whole app through a scripted socket; this file pins the
  * driver rules that are hard to reach from the UI: the mic is never held
- * while Rubi is silent, Interrupt during a tool call hands the floor back,
- * Finish endpoints the owner's last words, and a turn keeps the place it
- * was spoken in. One PASS/FAIL line per check; exit 0 means all passed.
+ * for Rubi (full duplex), a cut-off reply keeps only the words before he
+ * spoke, a tool call landing while Grok replies asks for no second reply,
+ * Finish waits only for an open sentence and commits nothing, and every
+ * turn keeps the place it was spoken in. One PASS/FAIL line per check; exit 0 means all passed.
  *
  *   node tests/e2e/driver.js
  */
@@ -94,7 +95,7 @@ async function connect({ keyterms, handlers = {} } = {}) {
     handlers: {
       onTurnBegin: () => seq++,
       onUserFinal: (text, info = {}) => turns.push({ speaker: 'user', text, seq: info.seq }),
-      onAssistantFinal: (text, info = {}) => turns.push({ speaker: 'assistant', text, seq: info.seq }),
+      onAssistantFinal: (text, info = {}) => turns.push({ speaker: 'assistant', text, seq: info.seq, stopped: info.stopped }),
       ...handlers,
     },
   });
@@ -108,52 +109,66 @@ async function connect({ keyterms, handlers = {} } = {}) {
   return { live, ws, capture, turns };
 }
 
-/* ------------------------------------------- M8: glossary key terms */
+/* ------------------- M8: session.update (VAD silence, transcription) */
 
 {
   const { ws } = await connect({ keyterms: ['Mooroolbark', 'Chirnside Park'] });
   const update = ws.sent[0];
-  check('session.update sends the glossary keyterms',
+  check('session.update sends grok-transcribe with the glossary keyterms',
     JSON.stringify(update.session.audio.input.transcription) ===
-      '{"keyterms":["Mooroolbark","Chirnside Park"]}',
+      '{"model":"grok-transcribe","keyterms":["Mooroolbark","Chirnside Park"]}',
     JSON.stringify(update.session.audio.input.transcription));
+  check('server VAD carries the end-of-turn silence',
+    update.session.turn_detection.type === 'server_vad' &&
+      update.session.turn_detection.silence_duration_ms === 1200,
+    JSON.stringify(update.session.turn_detection));
 }
 
 {
   const { ws } = await connect({ keyterms: [] });
   check('an empty glossary sends no keyterms key',
-    JSON.stringify(ws.sent[0].session.audio.input.transcription) === '{}');
+    JSON.stringify(ws.sent[0].session.audio.input.transcription) === '{"model":"grok-transcribe"}');
 }
 
-/* ------------------------- M9: never muted while Rubi says nothing */
+/* -------------------- M9: full duplex, the mic is never held for Rubi */
 
 {
   const { live, ws, capture } = await connect();
-  ws.readyState = 3;
-  live.requestResponse();
-  check('a response that could not be sent does not hold the mic',
-    capture.state === 'open' && live.requested === false);
+  live.start({ greet: true });
+  check('the mic opens with the greeting request', capture.state === 'open' &&
+    ws.types().includes('response.create'));
+  ws.serverSend({ type: 'response.created', response: { id: 'r1' } });
+  ws.serverSend({ type: 'response.output_audio_transcript.delta', response_id: 'r1', delta: 'Hello' });
+  check('the mic stays open while Rubi speaks', capture.state === 'open' && capture.holds === 0);
+  live.close();
+  check('only close holds the mic', capture.holds === 1);
 }
+
+/* ------------------- M10: talking over Rubi, and the tool call */
 
 {
-  const { live, capture } = await connect();
-  live.start({ greet: true });
-  check('the mic is held while the greeting is requested', capture.state === 'held');
-  await wait(6300); // RESPONSE_START_TIMEOUT_MS + a margin
-  check('the mic reopens when response.created never arrives',
-    capture.state === 'open' && live.requested === false);
+  const { live, ws, turns } = await connect();
+  live.start({ greet: false });
+  ws.serverSend({ type: 'response.created', response: { id: 'r1' } });
+  ws.serverSend({ type: 'response.output_audio_transcript.delta', response_id: 'r1', delta: 'I see you mentioned' });
+  ws.serverSend({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
+  ws.serverSend({ type: 'response.output_audio_transcript.delta', response_id: 'r1', delta: ' LATE WORDS' });
+  ws.serverSend({ type: 'response.output_audio_transcript.done', response_id: 'r1', transcript: 'I see you mentioned LATE WORDS' });
+  ws.serverSend({ type: 'response.done', response: { id: 'r1', status: 'cancelled' } });
+  const rubi = turns.find((turn) => turn.speaker === 'assistant');
+  check('a cut-off reply keeps only the words before he spoke, marked stopped',
+    rubi && rubi.text === 'I see you mentioned' && rubi.stopped === true, JSON.stringify(rubi));
+  check('the client never cancels or commits',
+    !ws.types().includes('response.cancel') && !ws.types().includes('input_audio_buffer.commit'));
   live.close();
 }
-
-/* ------------------- M10: Interrupt during a tool call releases the floor */
 
 {
   let resolveTool;
   const { live, ws, capture } = await connect({
     handlers: { onToolCall: () => new Promise((resolve) => { resolveTool = resolve; }) },
   });
-
-  live.start({ greet: true });
+  live.start({ greet: false });
   ws.serverSend({ type: 'response.created', response: { id: 'r1' } });
   ws.serverSend({
     type: 'response.function_call_arguments.done',
@@ -162,38 +177,54 @@ async function connect({ keyterms, handlers = {} } = {}) {
     arguments: '{"topic":"the creek"}',
   });
   ws.serverSend({ type: 'response.done', response: { id: 'r1' } });
-  await wait(20);
-  check('the mic is held while the archive is being read', capture.state === 'held');
-
-  const createsBefore = ws.types().filter((type) => type === 'response.create').length;
-  live.interrupt();
-  check('interrupt hands the floor back at once', capture.state === 'open');
-
+  check('the mic stays open while the archive is read', capture.state === 'open' && capture.holds === 0);
+  await wait(0);
   resolveTool('DOSSIER: the creek.');
-  await wait(40);
-
-  const outputs = ws.sent.filter(
-    (message) => message.item && message.item.type === 'function_call_output',
-  );
-  check('the interrupted tool call is still answered',
-    outputs.length === 1 && outputs[0].item.call_id === 'call_1');
-  check('no reply is requested after an interrupt',
-    ws.types().filter((type) => type === 'response.create').length === createsBefore);
-  check('the mic stays open after the tool call lands', capture.state === 'open');
+  await wait(20);
+  const tail = ws.sent.slice(-2);
+  check('function_call_output, then one response.create',
+    tail[0].item?.type === 'function_call_output' && tail[0].item.call_id === 'call_1' &&
+      tail[1].type === 'response.create');
   live.close();
 }
 
-/* ---------------- M11: Finish endpoints the owner's last words */
+{
+  let resolveTool;
+  const { live, ws } = await connect({
+    handlers: { onToolCall: () => new Promise((resolve) => { resolveTool = resolve; }) },
+  });
+  live.start({ greet: false });
+  ws.serverSend({ type: 'response.created', response: { id: 'r1' } });
+  ws.serverSend({
+    type: 'response.function_call_arguments.done',
+    response_id: 'r1',
+    call_id: 'call_1',
+    arguments: '{"topic":"the creek"}',
+  });
+  ws.serverSend({ type: 'response.done', response: { id: 'r1' } });
+  // He speaks during the lookup and Grok starts answering him.
+  ws.serverSend({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
+  ws.serverSend({ type: 'response.created', response: { id: 'r2' } });
+  const before = ws.sent.length;
+  await wait(0);
+  resolveTool('DOSSIER: the creek.');
+  await wait(20);
+  const after = ws.sent.slice(before).map((message) => message.type);
+  check('a tool call landing while Grok replies is answered, with no second reply',
+    after.length === 1 && after[0] === 'conversation.item.create', after.join(','));
+  live.close();
+}
+
+/* ------------------------------- M11: Finish and the 30-second note */
 
 {
   const { live, ws, turns } = await connect();
   live.start({ greet: false });
-  live.sendAudio(new Int16Array(400));
+  ws.serverSend({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
 
   const drained = live.drain(1500);
   await wait(20);
-  check('finish commits the input buffer',
-    ws.types().includes('input_audio_buffer.commit'));
+  check('finish sends no buffer commit', !ws.types().includes('input_audio_buffer.commit'));
 
   ws.serverSend({
     type: 'conversation.item.input_audio_transcription.completed',
@@ -202,19 +233,33 @@ async function connect({ keyterms, handlers = {} } = {}) {
   });
   const started = Date.now();
   await drained;
-  check('finish stops waiting as soon as the words arrive',
+  check('finish stops waiting as soon as his words arrive',
     Date.now() - started < 400 && turns.length === 1,
     `${Date.now() - started}ms, ${turns.length} turn(s)`);
   live.close();
 }
 
 {
-  const { live, ws } = await connect();
+  const { live } = await connect();
   live.start({ greet: false });
-  await live.drain(200);
-  check('nothing said means nothing to commit',
-    !ws.types().includes('input_audio_buffer.commit'));
+  const started = Date.now();
+  await live.drain(1500);
+  check('finish does not wait when he is not mid-sentence', Date.now() - started < 100,
+    `${Date.now() - started}ms`);
   live.close();
+}
+
+{
+  let dropped = false;
+  const { live, ws } = await connect({ handlers: { onDrop: () => { dropped = true; } } });
+  live.start({ greet: false });
+  live.note('About 30 seconds left.');
+  const note = ws.sent[ws.sent.length - 1];
+  check('the wrap-up note is a system item and asks for no reply',
+    note.type === 'conversation.item.create' && note.item.role === 'system' &&
+      !ws.sent.slice(1).some((message) => message.type === 'response.create'));
+  live.close();
+  check('Finish closes the socket without reporting a drop', !dropped && ws.readyState === 3);
 }
 
 /* ------------------- M12: a turn keeps the place it was spoken in */
@@ -223,7 +268,7 @@ async function connect({ keyterms, handlers = {} } = {}) {
   const { live, ws, turns } = await connect();
   live.start({ greet: false });
 
-  ws.serverSend({ type: 'input_audio_buffer.speech_started' });
+  ws.serverSend({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
   ws.serverSend({
     type: 'conversation.item.input_audio_transcription.updated',
     item_id: 'u1',
@@ -248,6 +293,20 @@ async function connect({ keyterms, handlers = {} } = {}) {
   check('the user turn carries the earlier slot even though it landed later',
     user && assistant && user.seq < assistant.seq,
     `user=${user && user.seq} assistant=${assistant && assistant.seq}`);
+  live.close();
+}
+
+{
+  const { live, ws, turns } = await connect();
+  live.start({ greet: false });
+  ws.serverSend({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
+  ws.serverSend({ type: 'input_audio_buffer.speech_started', item_id: 'u2' });
+  ws.serverSend({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u2', transcript: 'Second.' });
+  ws.serverSend({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u1', transcript: 'First.' });
+  const first = turns.find((turn) => turn.text === 'First.');
+  const second = turns.find((turn) => turn.text === 'Second.');
+  check('each utterance keeps its own slot, whatever order the finals land in',
+    first && second && first.seq < second.seq, `first=${first && first.seq} second=${second && second.seq}`);
   live.close();
 }
 

@@ -382,12 +382,9 @@
             mode="live"
             :capture="capture"
             :time-label="timeRemaining"
-            :barge-in="bargeIn"
             :recovery-ok="!recoveryFailed"
-            @interrupt="interruptRubi"
             @finish="finishCapture"
             @reconnect="reconnectLive"
-            @toggle-barge-in="toggleBargeIn"
             @resume-audio="resumeAudio"
           ></capture-console>
         </section>
@@ -1401,8 +1398,9 @@
       </main>
 
       <nav v-if="!capture" class="mobile-dock" aria-label="Primary navigation">
+        <!-- Record is hidden from the phone dock for now. -->
         <button
-          v-for="item in navigation"
+          v-for="item in navigation.filter((entry) => entry.id !== 'record')"
           :key="item.id"
           :class="{ active: view === item.id }"
           @click="setView(item.id)"

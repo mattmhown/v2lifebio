@@ -433,10 +433,10 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   check('session.update carries the glossary keyterms', ws1.first.type === 'session.update' && ws1.first.session.turn_detection.type === 'server_vad' &&
     ws1.first.session.audio.input.format.rate === 24000 && ws1.first.session.voice === 'Eve' &&
     JSON.stringify(ws1.first.session.audio.input.transcription) ===
-      '{"keyterms":["Mooroolbark","Chirnside Park"]}',
+      '{"model":"grok-transcribe","keyterms":["Mooroolbark","Chirnside Park"]}',
     JSON.stringify(ws1.first.session.audio.input.transcription));
   await wait(300);
-  check('mic held while the greeting is requested', (await page.evaluate(() => window.__ws[0].audioAppends || 0)) === 0);
+  check('full duplex: mic streams from the start', (await page.evaluate(() => window.__ws[0].audioAppends || 0)) > 0);
 
   // Rubi greets
   await page.evaluate(() => {
@@ -448,7 +448,9 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   });
   await wait(100);
   check('Rubi caption streams', (await page.textContent('.caption-panel')).includes('RUBI · SPEAKING'));
-  check('interrupt button while speaking', await page.isVisible('button:has-text("Interrupt Rubi")'));
+  check('no Interrupt button or barge-in toggle while Rubi speaks',
+    !(await page.isVisible('button:has-text("Interrupt Rubi")')) &&
+    !(await page.isVisible('text=Hands-free barge-in')));
   const holdDuring = await page.evaluate(() => window.__ws[0].audioAppends || 0);
   await page.evaluate(() => {
     const ws = window.__ws[0];
@@ -457,11 +459,11 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   });
   await fitsViewport(page, '07-live-speaking');
   await page.screenshot({ path: `${SHOTS}/07-live-speaking.png` });
-  await page.waitForFunction(() => !document.querySelector('.btn-interrupt'), null, { timeout: 4000 });
-  check('half-duplex: mic held while Rubi spoke', holdDuring === 0, `appends during speech: ${holdDuring}`);
+  await page.waitForFunction(() => document.querySelector('.capture-state')?.textContent.includes('Listening'), null, { timeout: 4000 });
+  check('full duplex: mic streams while Rubi speaks', holdDuring > 0, `appends during speech: ${holdDuring}`);
   await wait(400);
   const appendsAfter = await page.evaluate(() => window.__ws[0].audioAppends || 0);
-  check('mic reopens after playback drains', appendsAfter > 0, `appends after: ${appendsAfter}`);
+  check('mic keeps streaming after playback drains', appendsAfter > holdDuring, `appends after: ${appendsAfter}`);
 
   // A non-fatal Grok error reaches the status line, not a toast
   await page.evaluate(() => window.__ws[0].serverSend({ type: 'error', error: { message: 'Transient upstream hiccup' } }));
@@ -487,7 +489,7 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     ws.serverSend({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u1', transcript: 'There was Dave and Shane from the apprenticeship.' });
   });
   await wait(50);
-  check('user final deduped by item_id', (await page.$$('.caption-turn.user:not(.caption-partial)')).length === 1);
+  check('a repeated final for the same item stays one row', (await page.$$('.caption-turn.user:not(.caption-partial)')).length === 1);
 
   // Tool call: function args arrive before response.done
   await page.evaluate(() => {
@@ -506,7 +508,7 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   const dossierCall = log.find((e) => e.path === '/v1/archive/dossier');
   check('dossier request sanitises ids', dossierCall.body.era_id === E(5) && dossierCall.body.arc_id === null && dossierCall.body.topic === 'apprenticeship mates');
 
-  // Rubi replies, owner interrupts mid-sentence
+  // Rubi replies, owner talks over her (server VAD reports his speech)
   await page.evaluate(() => {
     const ws = window.__ws[0];
     ws.serverSend({ type: 'response.created', response: { id: 'r3' } });
@@ -514,11 +516,11 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     ws.serverSend({ type: 'response.output_audio_transcript.delta', response_id: 'r3', delta: 'I see you mentioned the old house and' });
   });
   await wait(100);
-  await page.click('button:has-text("Interrupt Rubi")');
+  await page.evaluate(() => window.__ws[0].serverSend({ type: 'input_audio_buffer.speech_started', item_id: 'u9' }));
   await wait(50);
   const cancel = await page.evaluate(() => window.__ws[0].sent.some((m) => m.type === 'response.cancel'));
-  check('interrupt sends response.cancel', cancel);
-  // Late events from the cancelled response must not appear
+  check('talking over Rubi sends no response.cancel (server VAD interrupts)', !cancel);
+  // Late events from the cut-off response must not appear
   await page.evaluate(() => {
     const ws = window.__ws[0];
     ws.serverSend({ type: 'response.output_audio_transcript.delta', response_id: 'r3', delta: ' LATE WORDS' });
@@ -558,16 +560,14 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   const greetAfterReconnect = await page.evaluate(() => window.__ws[1].sent.filter((m) => m.type === 'response.create').length);
   check('no greeting on reconnect', greetAfterReconnect === 0);
 
-  // Audio interruption freezes the timer; Resume obeys the driver's mic rule
+  // Audio interruption freezes the timer; Resume reopens the mic
   await page.evaluate(() => window.__vm().handleAudioInterrupted('microphone'));
   await page.waitForSelector('button:has-text("Resume audio")');
   const frozenAt = await page.textContent('.capture-timer');
   await wait(2200);
   check('timer frozen while audio is interrupted', (await page.textContent('.capture-timer')) === frozenAt,
     `${frozenAt} -> ${await page.textContent('.capture-timer')}`);
-  // A tool call completes while audio is paused: its continuation has been
-  // requested but Rubi has not started (speaking is false). Resume must not
-  // open the mic in that gap.
+  // A tool call completes while audio is paused: it is still answered.
   await page.evaluate(() => {
     const ws = window.__ws[1];
     ws.serverSend({ type: 'response.created', response: { id: 'r10' } });
@@ -575,13 +575,11 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     ws.serverSend({ type: 'response.done', response: { id: 'r10' } });
   });
   await page.waitForFunction(() => window.__ws[1].sent.some((m) => m.type === 'response.create'));
-  await page.waitForFunction(() => !document.querySelector('.btn-interrupt'), null, { timeout: 4000 });
   await wait(200);
-  await page.click('button:has-text("Resume audio")');
-  await wait(100);
   const heldFrom = await page.evaluate(() => window.__ws[1].audioAppends || 0);
+  await page.click('button:has-text("Resume audio")');
   await wait(400);
-  check('resume keeps the mic held until the requested reply starts', (await page.evaluate(() => window.__ws[1].audioAppends || 0)) === heldFrom);
+  check('resume reopens the mic at once (full duplex)', (await page.evaluate(() => window.__ws[1].audioAppends || 0)) > heldFrom);
   await page.evaluate(() => {
     const ws = window.__ws[1];
     ws.serverSend({ type: 'response.created', response: { id: 'r11' } });
@@ -589,7 +587,7 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     ws.serverSend({ type: 'response.done', response: { id: 'r11' } });
   });
   await page.waitForFunction((from) => (window.__ws[1].audioAppends || 0) > from, heldFrom, { timeout: 4000 });
-  check('mic reopens after the continuation drains', true);
+  check('mic keeps streaming through the continuation', true);
   const resumedAt = await page.textContent('.capture-timer');
   await wait(1300);
   check('timer runs again after Resume audio', (await page.textContent('.capture-timer')) !== resumedAt);
@@ -612,7 +610,17 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   check('a late user transcript keeps its spoken place',
     spoken[0].includes('Dad drove us in the old Holden.') && spoken[1].includes('The old Holden?'),
     JSON.stringify(spoken));
-  await page.waitForFunction(() => !document.querySelector('.btn-interrupt'), null, { timeout: 4000 });
+  await wait(300);
+
+  // 30 seconds out: the owner is told, and Rubi gets a wrap-up note that
+  // asks for no reply.
+  const createsBeforeWrap = await page.evaluate(() => window.__ws[1].sent.filter((m) => m.type === 'response.create').length);
+  await page.evaluate(() => { window.__vm().capture.remaining = 31; });
+  await page.waitForSelector('.toast:has-text("30 seconds left")', { timeout: 4000 });
+  const wrap = await page.evaluate(() => window.__ws[1].sent.filter((m) => m.type === 'conversation.item.create' && m.item.role === 'system'));
+  check('30-second warning: toast plus one system wrap-up note, no reply requested',
+    wrap.length === 1 && wrap[0].item.content[0].text.includes('30 seconds') &&
+      (await page.evaluate(() => window.__ws[1].sent.filter((m) => m.type === 'response.create').length)) === createsBeforeWrap);
 
   // Owner mid-sentence taps Finish: the drain waits for their final words,
   // and a late Rubi response during the drain is ignored.
@@ -640,8 +648,8 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     !finishTexts.includes('LATE RUBI REPLY') && finish.body.transcript[2].stopped_early === true &&
     !('seq' in finish.body.transcript[0]) && !('at' in finish.body.transcript[0]) &&
     finish.body.recalled_moment_ids.length >= 2, JSON.stringify(finishTexts.map((t) => t.slice(0, 16))));
-  check('finish commits the input buffer so the last words are endpointed',
-    await page.evaluate(() => window.__ws[1].sent.some((m) => m.type === 'input_audio_buffer.commit')));
+  check('finish sends no input buffer commit (server VAD endpoints)',
+    !(await page.evaluate(() => window.__ws[1].sent.some((m) => m.type === 'input_audio_buffer.commit'))));
   check('session topic is the targets, not the card copy', finish.body.topic_directive === '');
   check('process triggered automatically', log.some((e) => e.path.endsWith('/process')));
   await page.waitForSelector('.summary-editor', { timeout: 10000 });
@@ -699,7 +707,8 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
 
   // ------------------------------------------------------ record flow
   await page.click('.icon-button[aria-label="Close summary"]');
-  await page.click('.mobile-dock button:has-text("Record")');
+  check('Record is hidden from the phone dock', !(await page.isVisible('.mobile-dock button:has-text("Record")')));
+  await page.evaluate(() => window.__vm().setView('record'));
   await page.waitForSelector('.focus-picker');
   check('record lobby shows suggestions (plan 6.3)', (await page.$$('.suggestion-card')).length === 3);
   check('record lobby CTA', (await page.textContent('.focus-start .btn-hero')).includes('Start recording'));
@@ -787,7 +796,7 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   });
   await noIdb.goto(BASE);
   await noIdb.waitForSelector('.page-heading h1');
-  await noIdb.click('.mobile-dock button:has-text("Record")');
+  await noIdb.evaluate(() => window.__vm().setView('record'));
   await noIdb.click('.focus-start .btn-hero');
   await noIdb.waitForSelector('.capture-shell');
   await noIdb.waitForSelector('.toast:has-text("Local recovery is unavailable")', { timeout: 4000 }).catch(() => null);

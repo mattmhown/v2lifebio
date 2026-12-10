@@ -12,9 +12,10 @@ node tests/e2e/run.js
 
 `driver.js` is a second, browserless pass over `grok-live.js` alone, with a
 fake socket and a fake microphone. It pins the rules the UI cannot reach:
-the mic is never held while Rubi is silent, Interrupt during a tool call
-still answers the call but asks for no reply, Finish commits the input
-buffer, and a turn keeps the place it was spoken in.
+the mic is never held for Rubi (full duplex), a cut-off reply keeps only
+the words before he spoke, a tool call landing while Grok replies is
+answered but asks for no second reply, Finish waits only for an open
+sentence and commits nothing, and a turn keeps the place it was spoken in.
 
 ```
 node tests/e2e/driver.js

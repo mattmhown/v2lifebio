@@ -278,7 +278,7 @@ this tree. Confirm none of the following exist before go-live:
       permissions 600
 - [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
       without `token=` returns `403 ACCESS_DENIED`
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-08b-v2-river`) and
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-10a-v2-river`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key
@@ -291,9 +291,11 @@ Desktop (Chrome/Safari):
 - [ ] Smart Topic Lobby: open conversation and targeted topic both start
 - [ ] Live: Rubi greets, speaks, captions render; tool call
       `load_topic_context` fires once per topic with no stall (deadlock
-      check); Interrupt stops playback mid-sentence and marks the turn
-      `INTERRUPTED`; headphones barge-in cancels playback on speech
-- [ ] 10:00 timer warn at 2:00 and danger pulse at 0:30; auto-finish at 0
+      check); talking over Rubi stops her playback and marks her turn
+      `INTERRUPTED`; the mic is never held, on speaker or headphones
+- [ ] 10:00 timer warn at 2:00 and danger pulse at 0:30; at 0:30 a
+      "30 seconds left" toast shows and Rubi wraps up at her next turn;
+      auto-finish at 0
 - [ ] Simulate drop (kill network): console freezes timer, offers
       Reconnect & Continue / Finish & Save Now; both work; transcript
       survives a full page reload via IndexedDB recovery banner, whose
@@ -308,11 +310,11 @@ Desktop (Chrome/Safari):
 
 iOS Safari (standalone PWA):
 - [ ] Add to Home Screen launches standalone with correct status bar
-- [ ] Bottom dock (phone widths) reaches Story, Lobby, Record, Atlas,
-      Search, Proofing and Sessions; hidden during a live capture
+- [ ] Bottom dock (phone widths) reaches Story, Live, Search and Atlas
+      (Record is hidden from the dock for now); hidden during a live capture
 - [ ] No focus zoom on inputs (16px floor); no rubber-band breakage
 - [ ] Microphone permission prompt; audio audibly clean (no aliasing,
-      no feedback echo with speaker-on half-duplex gating)
+      full duplex on the loudspeaker relies on browser echo cancellation)
 - [ ] Background the app mid-session (pagehide): timer freezes, recovery
       banner on return, Reconnect & Continue resumes without greeting
 - [ ] Service worker update banner appears after deploy; update applies
