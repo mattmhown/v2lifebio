@@ -17,7 +17,7 @@ import {
 import { GrokLive } from './grok-live.js';
 import { AaiRecorder } from './aai-record.js';
 
-const BUILD_ID = '2026-12-11a-v2-river';
+const BUILD_ID = '2026-12-11b-v2-river';
 const SUMMARY_POLL_LIMIT = 360000;
 const DEFAULT_SESSION_SECONDS = 600;
 const RECONNECT_TURNS = 8;
@@ -438,10 +438,9 @@ const FocusPicker = {
   template: `
     <section class="focus-picker">
       <div class="picker-head">
-        <div class="eyebrow">ONE SESSION · ONE CONVERSATION</div>
         <h2>
           {{ mode === 'live'
-            ? 'What’s on your mind today?'
+            ? 'What’s on your mind?'
             : 'What are you recording?' }}
         </h2>
 
@@ -452,12 +451,8 @@ const FocusPicker = {
       </div>
 
       <div class="focus-config topic-config">
-        <div class="eyebrow">START WITH A TOPIC · OPTIONAL</div>
-        <p>
-          Name a person, place, year or feeling. Rubi checks what’s already
-          recorded about it before the call, then opens by asking about it.
-          Leave it blank to just talk.
-        </p>
+        <div class="eyebrow">TOPIC · OPTIONAL</div>
+        <p>Rubi checks your archive for it, then opens by asking about it.</p>
         <form class="focus-entry-search well-recessed" @submit.prevent="start">
           <input
             v-model="topic"
@@ -479,7 +474,7 @@ const FocusPicker = {
       </div>
 
       <div class="target-panel">
-        <div class="eyebrow">FOCUS ON AN ERA, ARC OR MOMENT · OPTIONAL</div>
+        <div class="eyebrow">FOCUS · OPTIONAL</div>
 
         <div class="segment-track" role="group" aria-label="Focus on">
           <button
@@ -1049,7 +1044,6 @@ const app = Vue.createApp({
       swRegistration: null,
       updateAvailable: false,
 
-      openEraMenuId: null,
       expandedDraftMoments: {},
       searchDebounceTimer: null,
     };
@@ -1088,14 +1082,6 @@ const app = Vue.createApp({
         counts[`${cell.era_id}:${cell.arc_id}`] = cell.moment_count || 0;
       }
       return counts;
-    },
-
-    completedEraCount() {
-      return this.eras.filter((era) => era.baseline_status === 'baselined').length;
-    },
-
-    exploredCoreArcCount() {
-      return this.coreArcs.filter((arc) => arc.moment_count > 0).length;
     },
 
     recentSessions() {
@@ -1326,7 +1312,6 @@ const app = Vue.createApp({
 
       this.view = view;
       this.setupFocus = null;
-      this.openEraMenuId = null;
 
       if (view === 'search' && !this.search.searched) {
         this.searchMoments(false);
@@ -1442,7 +1427,6 @@ const app = Vue.createApp({
       else if (this.momentDraft) this.momentDraft = null;
       else if (this.moment) this.closeMoment();
       else if (this.homeFocus) this.homeFocus = null;
-      else if (this.openEraMenuId) this.openEraMenuId = null;
     },
 
     /* ---------------------------------------------- home focus sheet */
@@ -1488,7 +1472,6 @@ const app = Vue.createApp({
         return;
       }
 
-      this.openEraMenuId = null;
       this.view = mode;
       this.setupFocus = { ...focus };
     },
@@ -1642,7 +1625,6 @@ const app = Vue.createApp({
     /* ----------------------------------------------------------- eras */
 
     openEraEditor(era = null) {
-      this.openEraMenuId = null;
       this.eraDraft = era
         ? {
           id: era.id,
@@ -1715,20 +1697,6 @@ const app = Vue.createApp({
         this.homeFocus = null;
         await this.loadBootstrap();
         this.toast('Era deleted; moments retained', 'success');
-      } catch (error) {
-        this.toast(error.message, 'error');
-      }
-    },
-
-    async setEraBaseline(era, status) {
-      this.openEraMenuId = null;
-
-      try {
-        await api(`/v1/eras/${encodeURIComponent(era.id)}/baseline`, {
-          method: 'POST',
-          body: { status },
-        });
-        await this.loadBootstrap();
       } catch (error) {
         this.toast(error.message, 'error');
       }

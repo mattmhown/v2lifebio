@@ -322,9 +322,35 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   await page.waitForSelector('.page-heading h1');
   check('home renders', (await page.textContent('.page-heading h1')).includes('Life Story'));
   check('greeting uses owner first name', /Good (morning|afternoon|evening), Matt$/.test((await page.textContent('.page-heading .eyebrow')).trim()));
-  check('hero shows no suggestion', (await page.textContent('.invitation-hero h2')).includes('Your foundation is in place.'));
-  check('hero has no Record button', !(await page.isVisible('.invitation-hero button:has-text("Record")')));
-  check('hero archive line', /6 eras · 3 sketched · 3 of 6 core arcs/.test((await page.textContent('.hero-archive-line')).replace(/\s+/g, ' ')));
+  check('memory foundation card removed', !(await page.$('.invitation-hero')) && !(await page.isVisible('text=MEMOIR FOUNDATION READY')));
+  check('Memory Map is the first card on Life Story, with Talk with Rubi',
+    await page.evaluate(() => document.querySelector('.page-heading').nextElementSibling?.classList.contains('memory-map')) &&
+    (await page.textContent('.memory-map h2')).trim() === 'Memory Map' &&
+    (await page.isVisible('.memory-map .btn-brass:has-text("Talk with Rubi")')));
+  check('matrix rows x cols', (await page.$$('.era-arc-matrix tbody tr')).length === 6 &&
+    (await page.$$('.era-arc-matrix thead th')).length === 7);
+  check('matrix filled cells', (await page.$$('.matrix-cell.filled')).length === 4);
+  check('Memory Map is gold: brass card border and filled squares',
+    await page.evaluate(() => {
+      const brass = 'rgba(216, 177, 120, 0.3)';
+      return getComputedStyle(document.querySelector('.memory-map')).borderTopColor === brass &&
+        getComputedStyle(document.querySelector('.matrix-cell.filled')).borderTopColor === brass;
+    }));
+  check('era cards show no summary and no pencil',
+    !(await page.$('.era-description')) && !(await page.$('.era-card [aria-label="Edit era"]')));
+  const arcLayout = await page.evaluate(() => {
+    const card = document.querySelector('.macro-card');
+    const mid = (el) => { const r = el.getBoundingClientRect(); return r.left + r.width / 2; };
+    const box = (sel) => card.querySelector(sel).getBoundingClientRect();
+    return {
+      iconAbove: box('.macro-medallion').bottom <= box('.macro-copy strong').top,
+      centred: [mid(card.querySelector('.macro-medallion')), mid(card.querySelector('.macro-copy strong')), mid(card.querySelector('.macro-meta'))]
+        .every((x) => Math.abs(x - mid(card)) <= 2),
+      oneLine: Math.abs(box('.macro-count').top - box('.macro-status').top) <= 4,
+    };
+  });
+  check('arc cards: icon above title, centred; count and status on one line',
+    arcLayout.iconAbove && arcLayout.centred && arcLayout.oneLine, JSON.stringify(arcLayout));
   check('era timeline count', (await page.$$('.era-timeline-item')).length === 6);
   check('arcs grid shows 7 arcs', (await page.$$('.macro-card')).length === 7);
   check('recent sessions merged & deduped', (await page.$$('.session-row')).length === 2);
@@ -358,6 +384,9 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   await page.click('.era-card-main >> nth=1');
   await page.waitForSelector('.modal .entry-card');
   check('era focus sheet lists moments', (await page.$$('.modal .entry-card')).length === 2);
+  check('era sheet pins the full summary under the title, outside the scroll',
+    (await page.textContent('.modal .modal-header .sheet-summary')).trim() === 'Living in Coldstream.' &&
+    !(await page.$('.modal .modal-scroll .sheet-summary')));
   const focusCall = log.filter((e) => e.path.startsWith('/v1/moments?era_id=')).length;
   check('era focus sheet queries by era_id', focusCall === 1);
   await page.click('.modal .entry-card >> nth=0');
@@ -411,10 +440,11 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
 
   // ---------------------------------------------------------- atlas
   await page.click('.mobile-dock button:has-text("Atlas")');
-  await page.waitForSelector('.era-arc-matrix');
-  check('matrix rows x cols', (await page.$$('.era-arc-matrix tbody tr')).length === 6 &&
-    (await page.$$('.era-arc-matrix thead th')).length === 7);
-  check('matrix filled cells', (await page.$$('.matrix-cell.filled')).length === 4);
+  await page.waitForSelector('.atlas-macro-list');
+  const atlasSections = await page.$$eval('.page-stack > .content-section .section-heading .eyebrow', (els) => els.map((el) => el.textContent.trim()));
+  check('atlas holds only Core arcs and Storyline arcs',
+    JSON.stringify(atlasSections) === '["CORE ARCS","STORYLINE ARCS"]' && !(await page.$('.era-arc-matrix')),
+    JSON.stringify(atlasSections));
   check('atlas has no overview card or Continue suggestion',
     !(await page.$('.progress-overview')) && !(await page.isVisible('button:has-text("Continue:")')));
   check('storyline section lists storyline arc', (await page.textContent('body')).includes('The band years'));
@@ -429,7 +459,9 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   const arcPost = log.find((e) => e.method === 'POST' && e.path === '/v1/arcs');
   check('storyline create posts kind storyline', arcPost && arcPost.body.kind === 'storyline' && arcPost.body.title === 'Footy club');
 
-  // Matrix cell -> Live lobby preselected
+  // Memory Map gap (Life Story) -> Live lobby preselected
+  await page.click('.mobile-dock button:has-text("Story")');
+  await page.waitForSelector('.memory-map');
   await page.click(`.era-arc-matrix tbody tr:nth-child(3) .matrix-cell >> nth=1`);
   await page.waitForSelector('.focus-picker');
   const cellTargets = await page.textContent('.target-summary');
@@ -444,6 +476,11 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
   // ------------------------------------------------------- live flow
   await page.click('.mobile-dock button:has-text("Live")');
   await page.waitForSelector('.focus-picker');
+  check('lobby copy is short: heading, TOPIC and FOCUS labels',
+    (await page.textContent('.picker-head h2')).trim() === 'What’s on your mind?' &&
+    JSON.stringify(await page.$$eval('.focus-picker > .topic-config > .eyebrow, .focus-picker > .target-panel > .eyebrow', (els) => els.map((el) => el.textContent.trim()))) ===
+      '["TOPIC · OPTIONAL","FOCUS · OPTIONAL"]' &&
+    !(await page.isVisible('text=ONE SESSION')));
   check('lobby shows no suggestions, intro or trust strip',
     !(await page.$('.suggestion-card')) && !(await page.$('.focus-picker-intro')) && !(await page.$('.trust-strip')));
   check('lobby Era / Arc / Moment buttons visible, none selected, no list open',
@@ -790,12 +827,12 @@ const idbDump = (page) => page.evaluate(() => new Promise((resolve) => {
     finishRecord.body.transcript.map((t) => t.text).join('|') === 'It was a red Commodore.|Bought it from Dad.|last words before the end',
     finishRecord.body.transcript.map((t) => t.text).join('|'));
 
-  // ------------------------------------- Home hero opens the Live lobby
+  // -------------------------- Memory Map's Talk with Rubi opens the Live lobby
   await page.click('.icon-button[aria-label="Close summary"]');
   await page.click('.mobile-dock button:has-text("Story")');
-  await page.click('.invitation-hero button:has-text("Talk with Rubi")');
+  await page.click('.memory-map button:has-text("Talk with Rubi")');
   await page.waitForSelector('.focus-picker');
-  check('hero Talk with Rubi opens the Live lobby, open-ended by default',
+  check('Memory Map Talk with Rubi opens the Live lobby, open-ended by default',
     (await page.textContent('.focus-start .btn-hero')).includes('Start open-ended with Rubi'));
   await page.click('.focus-start .btn-hero');
   await page.waitForFunction(() => window.__ws.length === 4 && window.__ws[3].sent.some((m) => m.type === 'response.create'));

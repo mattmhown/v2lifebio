@@ -159,35 +159,55 @@
             </button>
           </div>
 
-          <article class="invitation-hero">
-            <div class="hero-content">
-              <div class="eyebrow">MEMOIR FOUNDATION READY</div>
+          <article v-if="eras.length && coreArcs.length" class="memory-map">
+            <div class="eyebrow">ERA × ARC</div>
+            <h2>Memory Map</h2>
+            <p class="memory-map-help">
+              Gaps are arcs not yet covered in that era. Tap one to talk about it.
+            </p>
 
-              <h2>Your foundation is in place.</h2>
-
-              <p>
-                Keep adding detail whenever a memory returns. Nothing here is
-                finished or locked.
-              </p>
-
-              <div class="hero-actions">
-                <button class="btn btn-brass btn-hero" @click="setView('live')">
-                  Talk with Rubi
-                  <span class="cue-icon" v-html="icon('arrowRight')"></span>
-                </button>
-
-                <div class="hero-secondary">
-                  <button class="btn btn-titanium" @click="setView('progress')">
-                    Life Atlas
-                  </button>
-                </div>
-              </div>
+            <div class="matrix-scroll">
+              <table class="era-arc-matrix">
+                <thead>
+                  <tr>
+                    <th scope="col" class="matrix-corner">Era</th>
+                    <th
+                      v-for="arc in coreArcs"
+                      :key="arc.id"
+                      scope="col"
+                      :title="arc.title"
+                    >
+                      <span class="matrix-arc-icon" v-html="arcIcon(arc)"></span>
+                      <span class="matrix-arc-label">{{ arc.title.split(' ')[0] }}</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="era in eras" :key="era.id">
+                    <th scope="row">
+                      <span class="matrix-era-title">{{ shortEraTitle(era) }}</span>
+                      <span class="matrix-era-years">{{ eraRange(era) }}</span>
+                    </th>
+                    <td v-for="arc in coreArcs" :key="arc.id">
+                      <button
+                        type="button"
+                        class="matrix-cell"
+                        :class="{ filled: matrixCount(era, arc) > 0 }"
+                        :aria-label="arc.title + ' during ' + era.title + ': ' + momentLabel(matrixCount(era, arc))"
+                        @click="startMatrixCell(era, arc)"
+                      >
+                        {{ matrixCount(era, arc) || '' }}
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
 
-            <div class="hero-archive-line">
-              {{ eras.length }} eras · {{ completedEraCount }} sketched ·
-              {{ exploredCoreArcCount }} of {{ coreArcs.length }} core arcs
-            </div>
+            <button class="btn btn-brass btn-hero" @click="setView('live')">
+              Talk with Rubi
+              <span class="cue-icon" v-html="icon('arrowRight')"></span>
+            </button>
           </article>
 
           <section class="content-section">
@@ -234,9 +254,6 @@
                     </div>
 
                     <h3>{{ era.title }}</h3>
-                    <p class="era-description">
-                      {{ era.description || 'Open this chapter of your life.' }}
-                    </p>
 
                     <div class="era-card-footer">
                       <span>{{ momentLabel(era.moment_count) }}</span>
@@ -245,14 +262,6 @@
                         <span class="cue-icon" v-html="icon('arrowRight')"></span>
                       </span>
                     </div>
-                  </button>
-
-                  <button
-                    class="icon-button era-edit"
-                    @click.stop="openEraEditor(era)"
-                    aria-label="Edit era"
-                  >
-                    <span class="cue-icon" v-html="icon('edit')"></span>
                   </button>
                 </article>
               </article>
@@ -280,15 +289,14 @@
 
                 <span class="macro-copy">
                   <strong>{{ arc.title }}</strong>
-                  <span class="macro-count">
-                    {{ momentLabel(arc.moment_count) }}
-                    <template v-if="arc.kind !== 'core'"> · storyline</template>
+                  <span class="macro-meta">
+                    <span class="macro-count">{{ momentLabel(arc.moment_count) }}</span>
+                    <span class="macro-status" :class="'dot-' + arcStatus(arc)">
+                      <span class="status-dot" aria-hidden="true"></span>
+                      {{ displayArcStatus(arc) }}
+                    </span>
                   </span>
-                </span>
-
-                <span class="macro-status" :class="'dot-' + arcStatus(arc)">
-                  <span class="status-dot" aria-hidden="true"></span>
-                  {{ displayArcStatus(arc) }}
+                  <span v-if="arc.kind !== 'core'" class="macro-kind">Storyline</span>
                 </span>
               </button>
             </div>
@@ -509,148 +517,6 @@
               <h1>Atlas</h1>
             </div>
           </div>
-
-          <section v-if="eras.length && coreArcs.length" class="content-section">
-            <div class="section-heading">
-              <div>
-                <div class="eyebrow">ERA × ARC</div>
-                <h2>Blind spots across your life</h2>
-              </div>
-            </div>
-
-            <div class="matrix-card card-25d">
-              <div class="matrix-scroll">
-                <table class="era-arc-matrix">
-                  <thead>
-                    <tr>
-                      <th scope="col" class="matrix-corner">Era</th>
-                      <th
-                        v-for="arc in coreArcs"
-                        :key="arc.id"
-                        scope="col"
-                        :title="arc.title"
-                      >
-                        <span class="matrix-arc-icon" v-html="arcIcon(arc)"></span>
-                        <span class="matrix-arc-label">{{ arc.title.split(' ')[0] }}</span>
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="era in eras" :key="era.id">
-                      <th scope="row">
-                        <span class="matrix-era-title">{{ shortEraTitle(era) }}</span>
-                        <span class="matrix-era-years">{{ eraRange(era) }}</span>
-                      </th>
-                      <td v-for="arc in coreArcs" :key="arc.id">
-                        <button
-                          type="button"
-                          class="matrix-cell"
-                          :class="{ filled: matrixCount(era, arc) > 0 }"
-                          :aria-label="arc.title + ' during ' + era.title + ': ' + momentLabel(matrixCount(era, arc))"
-                          @click="startMatrixCell(era, arc)"
-                        >
-                          {{ matrixCount(era, arc) || '' }}
-                        </button>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <p class="form-help">
-                Empty cells are storylines with nothing recorded in that era.
-                Tap one to open a Live session aimed at it.
-              </p>
-            </div>
-          </section>
-
-          <section class="content-section">
-            <div class="section-heading">
-              <div>
-                <div class="eyebrow">PERMANENT ERAS</div>
-                <h2>Era chapters</h2>
-              </div>
-            </div>
-
-            <div class="atlas-era-list">
-              <article
-                v-for="era in eras"
-                :key="era.id"
-                class="atlas-era-row card-25d"
-              >
-                <div class="atlas-era-main">
-                  <span class="era-years">{{ eraRange(era) }}</span>
-                  <h3>{{ era.title }}</h3>
-                  <p>
-                    {{ momentLabel(era.moment_count) }}
-                    ·
-                    <span
-                      class="atlas-status"
-                      :class="'text-' + era.baseline_status"
-                    >
-                      {{ displayEraStatus(era.baseline_status) }}
-                    </span>
-                  </p>
-                </div>
-
-                <div class="atlas-era-actions">
-                  <button
-                    class="btn btn-titanium btn-small"
-                    @click="startFocusedCapture('live', { era_id: era.id })"
-                  >
-                    {{ era.baseline_status === 'baselined'
-                      ? 'Add detail'
-                      : 'Sketch with Rubi' }}
-                  </button>
-
-                  <div class="overflow-wrap">
-                    <button
-                      class="icon-button"
-                      :class="{ active: openEraMenuId === era.id }"
-                      aria-label="Era admin actions"
-                      @click="openEraMenuId = openEraMenuId === era.id
-                        ? null
-                        : era.id"
-                    >
-                      <span class="cue-icon" v-html="icon('moreHorizontal')"></span>
-                    </button>
-
-                    <div
-                      v-if="openEraMenuId === era.id"
-                      class="overflow-menu"
-                    >
-                      <button
-                        v-if="era.baseline_status === 'pending'"
-                        @click="setEraBaseline(era, 'skipped')"
-                      >
-                        Skip
-                      </button>
-                      <button
-                        v-else-if="era.baseline_status === 'skipped'"
-                        @click="setEraBaseline(era, 'pending')"
-                      >
-                        Reopen
-                      </button>
-                      <button
-                        v-else
-                        @click="setEraBaseline(era, 'pending')"
-                      >
-                        Mark pending
-                      </button>
-                      <button
-                        v-if="era.baseline_status !== 'baselined'"
-                        @click="setEraBaseline(era, 'baselined')"
-                      >
-                        Mark sketched
-                      </button>
-                      <button @click="openEraEditor(era)">
-                        Edit era
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            </div>
-          </section>
 
           <section class="content-section">
             <div class="section-heading">
@@ -1344,6 +1210,9 @@
                 {{ homeFocus.kind === 'era' ? 'ERA CHAPTER' : 'LIFE ARC' }}
               </div>
               <h2>{{ homeFocus.title }}</h2>
+              <p v-if="currentEra && currentEra.description" class="sheet-summary">
+                {{ currentEra.description }}
+              </p>
             </div>
             <button
               class="icon-button"
