@@ -278,7 +278,7 @@ this tree. Confirm none of the following exist before go-live:
       permissions 600
 - [ ] `access_token` set in `api-config.php`; `curl -i https://SITE/api.php?path=/v1/bootstrap`
       without `token=` returns `403 ACCESS_DENIED`
-- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-11a-v2-river`) and
+- [ ] `sw.js` `CACHE_NAME` bumped (`life-bio-2026-12-11b-v2-river`) and
       `APP_SHELL_CRITICAL` lists every ES module
 - [ ] `.env` on droplet contains `XAI_API_KEY` + `ASSEMBLYAI_API_KEY`;
       browser never receives either key
@@ -292,6 +292,11 @@ Desktop (Chrome/Safari):
       Moment buttons (always visible, none selected by default) all start
 - [ ] Sheets: action buttons sit on the sheet's bottom edge; no sheet
       scrolls sideways, even with a long era title
+- [ ] Life Story: the Memory Map (gold card, gold filled squares) sits
+      first, and a gap opens Live aimed at it; era cards show no summary or
+      pencil, and the era sheet pins the full summary under its title;
+      arc cards centre icon, title, then count and status on one line
+- [ ] Atlas holds only Core arcs and Storyline arcs
 - [ ] Live: Rubi greets, speaks, captions render; tool call
       `load_topic_context` fires once per topic with no stall (deadlock
       check); talking over Rubi stops her playback and marks her turn
@@ -308,7 +313,7 @@ Desktop (Chrome/Safari):
       ForceEndpoint/Terminate, no AssemblyAI error 3007)
 - [ ] Proofing Studio: extraction appears, anchors show VERIFIED against
       raw turns, broken anchor highlights crimson and can be removed;
-      commit writes moments; Atlas matrix fills
+      commit writes moments; the Memory Map on Life Story fills
 - [ ] Search: `Churnside` fuzzy-matches `Chirnside Park`; arc pills and
       Turning Points toggle filter; moment editor saves, links, deletes
 

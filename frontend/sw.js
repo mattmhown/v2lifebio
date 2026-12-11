@@ -1,5 +1,5 @@
-const CACHE_NAME = 'life-bio-2026-12-11a-v2-river';
-const BUILD_ID = '2026-12-11a-v2-river';
+const CACHE_NAME = 'life-bio-2026-12-11b-v2-river';
+const BUILD_ID = '2026-12-11b-v2-river';
 
 // Every ES module is part of the shell: one missing module breaks the next
 // offline launch, so this list changes whenever js/ gains or renames a file.

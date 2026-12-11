@@ -211,14 +211,13 @@ h1 {
   color: var(--text-primary);
 }
 
-.invitation-hero h2 {
+.memory-map h2 {
   font-family: var(--font-serif);
   font-size: clamp(1.625rem, 5.5vw, 2.35rem);
   font-weight: 400;
   line-height: 1.15;
   letter-spacing: -0.02em;
   color: var(--text-primary);
-  margin-bottom: 10px;
 }
 
 .modal-header h2 {
@@ -249,19 +248,12 @@ h1 {
   color: var(--text-primary);
 }
 
-.atlas-era-row h3,
 .atlas-macro-main strong,
 .macro-copy strong {
   font-family: var(--font-serif);
   font-weight: 500;
   letter-spacing: -0.01em;
   color: var(--text-primary);
-}
-
-.atlas-era-row h3 {
-  font-size: 1.0625rem;
-  line-height: 1.3;
-  margin: 3px 0 2px;
 }
 
 .atlas-macro-main strong {
@@ -871,12 +863,15 @@ h1 {
 }
 
 /* --------------------------------------------------------------------------
-   10. Home — editorial invitation hero
+   10. Home — Memory Map card (Era × Arc chart lives in section 26)
    -------------------------------------------------------------------------- */
 
-.invitation-hero {
+.memory-map {
   position: relative;
-  padding: 26px 22px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 26px 22px 22px;
   border-radius: 26px;
   background:
     radial-gradient(
@@ -892,47 +887,24 @@ h1 {
   overflow: hidden;
 }
 
-.invitation-hero .eyebrow {
+.memory-map .eyebrow {
   color: var(--brass);
 }
 
-.hero-content > p {
-  font-size: 0.9375rem;
-  line-height: 1.55;
+.memory-map-help {
+  font-size: 0.875rem;
+  line-height: 1.5;
   color: var(--text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
-.hero-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin-top: 20px;
+/* The chart runs edge to edge in the card, as it did on the Atlas, so six
+   arc columns keep their room on narrow phones. */
+.memory-map .matrix-scroll {
+  margin: 4px -22px 6px;
 }
 
-.hero-actions .btn-hero {
+.memory-map .btn-hero {
   width: 100%;
-}
-
-.hero-secondary {
-  display: flex;
-  gap: 10px;
-}
-
-.hero-secondary .btn {
-  flex: 1;
-}
-
-.hero-archive-line {
-  margin-top: 20px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border-hairline);
-  font-size: 0.75rem;
-  color: var(--text-tertiary);
-  letter-spacing: 0.02em;
 }
 
 /* --------------------------------------------------------------------------
@@ -998,7 +970,6 @@ h1 {
 .era-card-main {
   display: block;
   width: 100%;
-  padding-right: 42px;
   text-align: left;
 }
 
@@ -1053,16 +1024,6 @@ h1 {
   color: var(--text-tertiary);
 }
 
-.era-description {
-  font-size: 0.90625rem;
-  line-height: 1.5;
-  color: var(--text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
 .era-card-footer {
   display: flex;
   align-items: center;
@@ -1089,12 +1050,6 @@ h1 {
   height: 14px;
 }
 
-.era-edit {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-}
-
 /* --------------------------------------------------------------------------
    12. Home — cross-life themes bento grid
    -------------------------------------------------------------------------- */
@@ -1108,10 +1063,10 @@ h1 {
 .macro-card {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
-  padding: 16px;
-  text-align: left;
+  padding: 16px 12px;
+  text-align: center;
   width: 100%;
 }
 
@@ -1148,8 +1103,36 @@ h1 {
 .macro-copy {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
+}
+
+.macro-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 6px;
+}
+
+/* Count and status share one line from 375px up, so both run small. */
+.macro-meta .macro-count {
+  font-size: 0.6875rem;
+}
+
+.macro-meta .macro-status {
+  gap: 4px;
+  font-size: 0.625rem;
+  letter-spacing: 0.02em;
+}
+
+.macro-kind {
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
 }
 
 .macro-count {
@@ -2328,95 +2311,14 @@ h1 {
 }
 
 /* --------------------------------------------------------------------------
-   17. Atlas — era chapters, themes
+   17. Atlas — core and storyline arcs
    -------------------------------------------------------------------------- */
-
-.atlas-era-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.atlas-era-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 16px;
-}
-
-.atlas-era-main {
-  flex: 1;
-  min-width: 0;
-}
-
-.atlas-era-main p {
-  font-size: 0.8125rem;
-  color: var(--text-tertiary);
-}
 
 .atlas-era-actions {
   display: flex;
   align-items: center;
   gap: 8px;
   flex: none;
-}
-
-.atlas-status.text-baselined {
-  color: var(--sage);
-}
-
-.atlas-status.text-pending {
-  color: var(--brass);
-}
-
-.atlas-status.text-skipped {
-  color: var(--text-tertiary);
-}
-
-.overflow-wrap {
-  position: relative;
-}
-
-.overflow-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 30;
-  display: flex;
-  flex-direction: column;
-  min-width: 160px;
-  padding: 6px;
-  border-radius: 14px;
-  background: #14191E;
-  border: 1px solid var(--border-hairline);
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6);
-  animation: menu-in 140ms ease-out;
-}
-
-@keyframes menu-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.overflow-menu button {
-  min-height: 44px;
-  padding: 0 12px;
-  border-radius: 10px;
-  text-align: left;
-  font-size: 0.875rem;
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-.overflow-menu button:active {
-  background: rgba(255, 255, 255, 0.05);
 }
 
 .atlas-macro-list {
@@ -3102,6 +3004,13 @@ fieldset.field {
   flex: none;
 }
 
+.sheet-summary {
+  margin-top: 6px;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
 .modal-intro {
   flex: none;
   padding: 0 18px 12px;
@@ -3688,7 +3597,7 @@ fieldset.field {
 .target-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .target-summary {
@@ -3755,14 +3664,6 @@ fieldset.field {
 }
 
 /* Era × Arc matrix ------------------------------------------------------- */
-
-.matrix-card {
-  padding: 12px 0 14px;
-}
-
-.matrix-card .form-help {
-  padding: 10px 16px 0;
-}
 
 .matrix-scroll {
   overflow-x: auto;
@@ -3866,9 +3767,9 @@ fieldset.field {
 }
 
 .matrix-cell.filled {
-  color: var(--mineral-soft);
-  background: var(--mineral-wash);
-  border: 1px solid rgba(102, 178, 181, 0.28);
+  color: var(--brass-bright);
+  background: var(--brass-wash);
+  border: 1px solid var(--border-brass);
   box-shadow: none;
 }
 
