@@ -161,41 +161,22 @@
 
           <article class="invitation-hero">
             <div class="hero-content">
-              <div class="eyebrow">
-                {{ topSuggestion ? 'SUGGESTED CONVERSATION' : 'MEMOIR FOUNDATION READY' }}
-              </div>
+              <div class="eyebrow">MEMOIR FOUNDATION READY</div>
 
-              <h2>{{ topSuggestion ? topSuggestion.title : 'Your foundation is in place.' }}</h2>
+              <h2>Your foundation is in place.</h2>
 
               <p>
-                {{ topSuggestion
-                  ? topSuggestion.prompt
-                  : 'Keep adding detail whenever a memory returns. Nothing here is finished or locked.' }}
+                Keep adding detail whenever a memory returns. Nothing here is
+                finished or locked.
               </p>
 
               <div class="hero-actions">
-                <button
-                  v-if="topSuggestion"
-                  class="btn btn-brass btn-hero"
-                  @click="startSuggestion(topSuggestion)"
-                >
-                  Begin with Rubi
-                  <span class="cue-icon" v-html="icon('arrowRight')"></span>
-                </button>
-
-                <button
-                  v-else
-                  class="btn btn-brass btn-hero"
-                  @click="setView('live')"
-                >
+                <button class="btn btn-brass btn-hero" @click="setView('live')">
                   Talk with Rubi
                   <span class="cue-icon" v-html="icon('arrowRight')"></span>
                 </button>
 
                 <div class="hero-secondary">
-                  <button class="btn btn-titanium" @click="setView('record')">
-                    Record freely
-                  </button>
                   <button class="btn btn-titanium" @click="setView('progress')">
                     Life Atlas
                   </button>
@@ -371,7 +352,6 @@
             mode="live"
             :eras="eras"
             :arcs="orderedArcs"
-            :suggestions="suggestions"
             :initial-focus="setupFocus"
             :max-seconds="maxSessionSeconds"
             @start="startCapture('live', $event)"
@@ -405,7 +385,6 @@
             mode="record"
             :eras="eras"
             :arcs="orderedArcs"
-            :suggestions="suggestions"
             :initial-focus="setupFocus"
             :max-seconds="maxSessionSeconds"
             @start="startCapture('record', $event)"
@@ -530,66 +509,6 @@
               <h1>Atlas</h1>
             </div>
           </div>
-
-          <article class="card-25d progress-overview">
-            <h2>
-              {{ foundationComplete
-                ? 'Your foundation is sketched'
-                : 'Shape your archive at your own pace' }}
-            </h2>
-
-            <div class="atlas-ribbon">
-              <div class="atlas-stage" :class="stepClass(lifeMapStatus)">
-                <span class="stage-node">
-                  <span
-                    v-if="lifeMapStatus === 'covered'"
-                    class="cue-icon"
-                    v-html="icon('check')"
-                  ></span>
-                </span>
-                <div>
-                  <strong>Life Map</strong>
-                  <span>Broad periods &amp; transitions</span>
-                </div>
-              </div>
-
-              <div class="atlas-stage" :class="stepClass(eraSweepStatus)">
-                <span class="stage-node">
-                  <span
-                    v-if="eraSweepStatus === 'covered'"
-                    class="cue-icon"
-                    v-html="icon('check')"
-                  ></span>
-                </span>
-                <div>
-                  <strong>Era Chapters</strong>
-                  <span>{{ completedEraCount }} of {{ eras.length }} sketched</span>
-                </div>
-              </div>
-
-              <div class="atlas-stage" :class="stepClass(arcSweepStatus)">
-                <span class="stage-node">
-                  <span
-                    v-if="arcSweepStatus === 'covered'"
-                    class="cue-icon"
-                    v-html="icon('check')"
-                  ></span>
-                </span>
-                <div>
-                  <strong>Core Arcs</strong>
-                  <span>{{ exploredCoreArcCount }} of {{ coreArcs.length }} explored</span>
-                </div>
-              </div>
-            </div>
-
-            <button
-              v-if="topSuggestion"
-              class="btn btn-brass btn-hero"
-              @click="startSuggestion(topSuggestion)"
-            >
-              Continue: {{ topSuggestion.title }}
-            </button>
-          </article>
 
           <section v-if="eras.length && coreArcs.length" class="content-section">
             <div class="section-heading">
@@ -1435,31 +1354,6 @@
             </button>
           </header>
 
-          <div class="focus-sheet-actions">
-            <button class="btn btn-brass" @click="startHomeCapture('live')">
-              Interview (Live)
-            </button>
-            <button class="btn btn-titanium" @click="startHomeCapture('record')">
-              Record freely
-            </button>
-            <button
-              v-if="currentEra"
-              class="icon-button"
-              aria-label="Edit era"
-              @click="openEraEditor(currentEra)"
-            >
-              <span class="cue-icon" v-html="icon('edit')"></span>
-            </button>
-            <button
-              v-if="currentArc && currentArc.kind === 'storyline'"
-              class="icon-button"
-              aria-label="Edit arc"
-              @click="openArcEditor(currentArc)"
-            >
-              <span class="cue-icon" v-html="icon('edit')"></span>
-            </button>
-          </div>
-
           <div class="modal-scroll">
             <div v-if="homeMomentsLoading" class="loading-line">
               Loading moments…
@@ -1478,6 +1372,28 @@
               ></moment-card>
             </div>
           </div>
+
+          <footer class="sheet-footer focus-sheet-actions">
+            <button class="btn btn-brass" @click="startHomeCapture('live')">
+              Interview (Live)
+            </button>
+            <button
+              v-if="currentEra"
+              class="icon-button"
+              aria-label="Edit era"
+              @click="openEraEditor(currentEra)"
+            >
+              <span class="cue-icon" v-html="icon('edit')"></span>
+            </button>
+            <button
+              v-if="currentArc && currentArc.kind === 'storyline'"
+              class="icon-button"
+              aria-label="Edit arc"
+              @click="openArcEditor(currentArc)"
+            >
+              <span class="cue-icon" v-html="icon('edit')"></span>
+            </button>
+          </footer>
         </section>
       </div>
 
@@ -1549,16 +1465,7 @@
               </blockquote>
             </div>
 
-            <div class="entry-actions">
-              <button class="btn btn-brass" @click="addDetail('live')">
-                Add detail (Live)
-              </button>
-              <button class="btn btn-titanium" @click="addDetail('record')">
-                Record
-              </button>
-              <button class="btn btn-titanium" @click="openMomentEditor">
-                Edit
-              </button>
+            <div class="entry-secondary-actions">
               <button
                 v-if="moment.source_session_id"
                 class="btn btn-ghost"
@@ -1573,6 +1480,15 @@
               </button>
             </div>
           </div>
+
+          <footer class="entry-actions">
+            <button class="btn btn-brass" @click="addDetail('live')">
+              Add detail (Live)
+            </button>
+            <button class="btn btn-titanium" @click="openMomentEditor">
+              Edit
+            </button>
+          </footer>
         </section>
       </div>
 
@@ -1703,20 +1619,20 @@
                 placeholder="Add a tag"
               ></chip-input>
             </div>
-
-            <div class="sheet-footer">
-              <button class="btn btn-ghost" @click="momentDraft = null">
-                Cancel
-              </button>
-              <button
-                class="btn btn-brass"
-                :disabled="momentSaving"
-                @click="saveMoment"
-              >
-                {{ momentSaving ? 'Saving…' : 'Save moment' }}
-              </button>
-            </div>
           </div>
+
+          <footer class="sheet-footer">
+            <button class="btn btn-ghost" @click="momentDraft = null">
+              Cancel
+            </button>
+            <button
+              class="btn btn-brass"
+              :disabled="momentSaving"
+              @click="saveMoment"
+            >
+              {{ momentSaving ? 'Saving…' : 'Save moment' }}
+            </button>
+          </footer>
         </section>
       </div>
 
@@ -1788,27 +1704,27 @@
                 </select>
               </label>
             </div>
-
-            <div class="sheet-footer">
-              <button
-                v-if="eraDraft.id"
-                class="text-button danger danger-text"
-                @click="deleteEra"
-              >
-                Delete era
-              </button>
-              <span v-else></span>
-
-              <div class="button-row">
-                <button class="btn btn-ghost" @click="eraDraft = null">
-                  Cancel
-                </button>
-                <button class="btn btn-brass" @click="saveEra">
-                  Save era
-                </button>
-              </div>
-            </div>
           </div>
+
+          <footer class="sheet-footer">
+            <button
+              v-if="eraDraft.id"
+              class="text-button danger danger-text"
+              @click="deleteEra"
+            >
+              Delete era
+            </button>
+            <span v-else></span>
+
+            <div class="button-row">
+              <button class="btn btn-ghost" @click="eraDraft = null">
+                Cancel
+              </button>
+              <button class="btn btn-brass" @click="saveEra">
+                Save era
+              </button>
+            </div>
+          </footer>
         </section>
       </div>
 
@@ -1873,27 +1789,27 @@
                 ></textarea>
               </label>
             </div>
-
-            <div class="sheet-footer">
-              <button
-                v-if="arcDraft.id && arcDraft.kind !== 'core'"
-                class="text-button danger danger-text"
-                @click="deleteArc"
-              >
-                Delete storyline
-              </button>
-              <span v-else></span>
-
-              <div class="button-row">
-                <button class="btn btn-ghost" @click="arcDraft = null">
-                  Cancel
-                </button>
-                <button class="btn btn-brass" @click="saveArc">
-                  Save arc
-                </button>
-              </div>
-            </div>
           </div>
+
+          <footer class="sheet-footer">
+            <button
+              v-if="arcDraft.id && arcDraft.kind !== 'core'"
+              class="text-button danger danger-text"
+              @click="deleteArc"
+            >
+              Delete storyline
+            </button>
+            <span v-else></span>
+
+            <div class="button-row">
+              <button class="btn btn-ghost" @click="arcDraft = null">
+                Cancel
+              </button>
+              <button class="btn btn-brass" @click="saveArc">
+                Save arc
+              </button>
+            </div>
+          </footer>
         </section>
       </div>
 

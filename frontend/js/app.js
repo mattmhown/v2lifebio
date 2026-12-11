@@ -17,7 +17,7 @@ import {
 import { GrokLive } from './grok-live.js';
 import { AaiRecorder } from './aai-record.js';
 
-const BUILD_ID = '2026-12-10b-v2-river';
+const BUILD_ID = '2026-12-11a-v2-river';
 const SUMMARY_POLL_LIMIT = 360000;
 const DEFAULT_SESSION_SECONDS = 600;
 const RECONNECT_TURNS = 8;
@@ -267,7 +267,6 @@ const FocusPicker = {
     mode: { type: String, required: true },
     eras: { type: Array, default: () => [] },
     arcs: { type: Array, default: () => [] },
-    suggestions: { type: Array, default: () => [] },
     initialFocus: { type: Object, default: null },
     maxSeconds: { type: Number, default: DEFAULT_SESSION_SECONDS },
   },
@@ -276,8 +275,7 @@ const FocusPicker = {
   data() {
     return {
       topic: '',
-      targetOpen: false,
-      choice: 'era',
+      choice: '',
       eraId: '',
       arcId: '',
       momentId: '',
@@ -351,11 +349,11 @@ const FocusPicker = {
       this.arcId = focus.arc_id || '';
       this.momentId = focus.moment_id || '';
       this.momentTitle = focus.moment_title || '';
-      this.targetOpen = this.hasTarget;
-
+      // Open the list that holds the incoming target; nothing open otherwise.
       if (this.momentId) this.choice = 'moment';
       else if (this.arcId && !this.eraId) this.choice = 'arc';
-      else this.choice = 'era';
+      else if (this.eraId) this.choice = 'era';
+      else this.choice = '';
 
       if (this.momentId && !this.momentTitle) {
         api(`/v1/moments/${encodeURIComponent(this.momentId)}`)
@@ -386,6 +384,11 @@ const FocusPicker = {
       }
     },
 
+    /** Era / Arc / Moment buttons: tap to open a list, tap again to close. */
+    pick(kind) {
+      this.choice = this.choice === kind ? '' : kind;
+    },
+
     toggleEra(id) {
       this.eraId = this.eraId === id ? '' : id;
     },
@@ -409,28 +412,6 @@ const FocusPicker = {
       this.arcId = '';
       this.momentId = '';
       this.momentTitle = '';
-    },
-
-    suggestionIcon(card) {
-      if (card.arc_id) {
-        return arcIcon(this.arcs.find((arc) => arc.id === card.arc_id));
-      }
-      if (card.moment_id) return icon('edit');
-      if (card.era_id) return icon('story');
-      return icon('live');
-    },
-
-    startSuggestion(card) {
-      // The card's title is display copy ("Sketch …", "Flesh out: …"); the
-      // backend derives the search topic from the card's own targets.
-      this.$emit('start', {
-        topic_directive: '',
-        era_id: card.era_id || null,
-        arc_id: card.arc_id || null,
-        moment_id: card.moment_id || null,
-        open_ended: false,
-        title: card.title,
-      });
     },
 
     start() {
@@ -464,35 +445,19 @@ const FocusPicker = {
             : 'What are you recording?' }}
         </h2>
 
-        <p class="focus-picker-intro">
-          {{ mode === 'live'
-            ? 'Pick a suggestion, name a topic, or simply start talking. Rubi looks up what is already recorded only when it helps.'
-            : 'Speak freely. No one answers, and Life Bio stores no audio—only the collated transcript.' }}
+        <p v-if="mode === 'record'" class="focus-picker-intro">
+          Speak freely. No one answers, and Life Bio stores no audio—only the
+          collated transcript.
         </p>
       </div>
 
-      <div v-if="suggestions.length" class="suggestion-list">
-        <div class="eyebrow">SUGGESTED FOR YOU</div>
-        <button
-          v-for="card in suggestions"
-          :key="card.title"
-          type="button"
-          class="suggestion-card is-tappable"
-          @click="startSuggestion(card)"
-        >
-          <span class="macro-medallion">
-            <span class="cue-icon" v-html="suggestionIcon(card)"></span>
-          </span>
-          <span class="suggestion-copy">
-            <strong>{{ card.title }}</strong>
-            <span>{{ card.prompt }}</span>
-          </span>
-          <span class="suggestion-cue cue-icon" v-html="icon('arrowRight')"></span>
-        </button>
-      </div>
-
       <div class="focus-config topic-config">
-        <div class="eyebrow">OR NAME YOUR OWN TOPIC</div>
+        <div class="eyebrow">START WITH A TOPIC · OPTIONAL</div>
+        <p>
+          Name a person, place, year or feeling. Rubi checks what’s already
+          recorded about it before the call, then opens by asking about it.
+          Leave it blank to just talk.
+        </p>
         <form class="focus-entry-search well-recessed" @submit.prevent="start">
           <input
             v-model="topic"
@@ -514,139 +479,131 @@ const FocusPicker = {
       </div>
 
       <div class="target-panel">
+        <div class="eyebrow">FOCUS ON AN ERA, ARC OR MOMENT · OPTIONAL</div>
+
+        <div class="segment-track" role="group" aria-label="Focus on">
+          <button
+            type="button"
+            class="segment-key"
+            :class="{ active: choice === 'era' }"
+            :aria-expanded="choice === 'era' ? 'true' : 'false'"
+            @click="pick('era')"
+          >
+            Era
+          </button>
+          <button
+            type="button"
+            class="segment-key"
+            :class="{ active: choice === 'arc' }"
+            :aria-expanded="choice === 'arc' ? 'true' : 'false'"
+            @click="pick('arc')"
+          >
+            Arc
+          </button>
+          <button
+            type="button"
+            class="segment-key"
+            :class="{ active: choice === 'moment' }"
+            :aria-expanded="choice === 'moment' ? 'true' : 'false'"
+            @click="pick('moment')"
+          >
+            Moment
+          </button>
+        </div>
+
+        <p v-if="targetSummary" class="target-summary">
+          Focus: {{ targetSummary }}
+        </p>
         <button
+          v-if="hasTarget"
           type="button"
-          class="target-toggle"
-          :aria-expanded="targetOpen ? 'true' : 'false'"
-          @click="targetOpen = !targetOpen"
+          class="text-button target-clear"
+          @click="clearTargets"
         >
-          <span class="target-toggle-copy">
-            <strong>Target an Era, Arc, or Moment</strong>
-            <span>{{ targetSummary || 'Optional' }}</span>
-          </span>
-          <span class="draft-entry-chevron" :class="{ open: targetOpen }">
-            <span class="cue-icon" v-html="icon('chevronRight')"></span>
-          </span>
+          Clear target
         </button>
 
-        <template v-if="targetOpen">
-          <div class="segment-track" role="tablist">
+        <div v-if="choice === 'era'" class="focus-config">
+          <div class="eyebrow">CHOOSE AN ERA</div>
+          <div class="era-select-list">
             <button
+              v-for="era in eras"
+              :key="era.id"
               type="button"
-              class="segment-key"
-              :class="{ active: choice === 'era' }"
-              @click="choice = 'era'"
+              class="era-select-row"
+              :class="{ selected: eraId === era.id }"
+              @click="toggleEra(era.id)"
             >
-              Era
-            </button>
-            <button
-              type="button"
-              class="segment-key"
-              :class="{ active: choice === 'arc' }"
-              @click="choice = 'arc'"
-            >
-              Arc
-            </button>
-            <button
-              type="button"
-              class="segment-key"
-              :class="{ active: choice === 'moment' }"
-              @click="choice = 'moment'"
-            >
-              Moment
+              <span class="era-select-radio" aria-hidden="true"></span>
+              <strong>{{ era.title }}</strong>
+              <span class="era-select-years">
+                {{ era.start_year || '?' }}–{{ era.end_year || 'now' }}
+              </span>
             </button>
           </div>
+        </div>
 
-          <div v-if="choice === 'era'" class="focus-config">
-            <div class="eyebrow">CHOOSE AN ERA</div>
-            <div class="era-select-list">
-              <button
-                v-for="era in eras"
-                :key="era.id"
-                type="button"
-                class="era-select-row"
-                :class="{ selected: eraId === era.id }"
-                @click="toggleEra(era.id)"
-              >
-                <span class="era-select-radio" aria-hidden="true"></span>
-                <strong>{{ era.title }}</strong>
-                <span class="era-select-years">
-                  {{ era.start_year || '?' }}–{{ era.end_year || 'now' }}
-                </span>
-              </button>
-            </div>
-          </div>
-
-          <div v-else-if="choice === 'arc'" class="focus-config">
-            <div class="eyebrow">CHOOSE AN ARC</div>
-            <div class="theme-select-list">
-              <button
-                v-for="arc in arcs"
-                :key="arc.id"
-                type="button"
-                class="theme-select-row"
-                :class="{ selected: arcId === arc.id }"
-                @click="toggleArc(arc.id)"
-              >
-                <span class="theme-select-icon" v-html="arcIcon(arc)"></span>
-                <strong>{{ arc.title }}</strong>
-                <span class="era-select-radio" aria-hidden="true"></span>
-              </button>
-            </div>
-          </div>
-
-          <div v-else class="focus-config">
-            <div class="eyebrow">FIND THE MOMENT TO EXTEND</div>
-
-            <form class="focus-entry-search well-recessed" @submit.prevent="searchMoments">
-              <input
-                v-model="momentQuery"
-                type="search"
-                placeholder="Search an existing moment…"
-              >
-              <button
-                type="submit"
-                class="focus-search-submit"
-                aria-label="Search moments"
-              >
-                <span class="cue-icon" v-html="icon('search')"></span>
-              </button>
-            </form>
-
-            <p v-if="searchError" class="focus-search-error">{{ searchError }}</p>
-            <p v-else-if="searching" class="focus-search-status">Searching…</p>
-
-            <div v-if="momentId" class="focus-entry-result selected">
-              <strong>{{ momentTitle || 'Selected moment' }}</strong>
-              <span>Selected for this session</span>
-            </div>
-
+        <div v-else-if="choice === 'arc'" class="focus-config">
+          <div class="eyebrow">CHOOSE AN ARC</div>
+          <div class="theme-select-list">
             <button
-              v-for="moment in momentResults"
-              :key="moment.id"
-              v-show="moment.id !== momentId"
+              v-for="arc in arcs"
+              :key="arc.id"
               type="button"
-              class="focus-entry-result"
-              @click="selectMoment(moment)"
+              class="theme-select-row"
+              :class="{ selected: arcId === arc.id }"
+              @click="toggleArc(arc.id)"
             >
-              <strong>{{ moment.title }}</strong>
-              <span>{{ moment.date_text || 'Undated' }}</span>
+              <span class="theme-select-icon" v-html="arcIcon(arc)"></span>
+              <strong>{{ arc.title }}</strong>
+              <span class="era-select-radio" aria-hidden="true"></span>
             </button>
+          </div>
+        </div>
+
+        <div v-else-if="choice === 'moment'" class="focus-config">
+          <div class="eyebrow">FIND THE MOMENT TO EXTEND</div>
+
+          <form class="focus-entry-search well-recessed" @submit.prevent="searchMoments">
+            <input
+              v-model="momentQuery"
+              type="search"
+              placeholder="Search an existing moment…"
+            >
+            <button
+              type="submit"
+              class="focus-search-submit"
+              aria-label="Search moments"
+            >
+              <span class="cue-icon" v-html="icon('search')"></span>
+            </button>
+          </form>
+
+          <p v-if="searchError" class="focus-search-error">{{ searchError }}</p>
+          <p v-else-if="searching" class="focus-search-status">Searching…</p>
+
+          <div v-if="momentId" class="focus-entry-result selected">
+            <strong>{{ momentTitle || 'Selected moment' }}</strong>
+            <span>Selected for this session</span>
           </div>
 
           <button
-            v-if="hasTarget"
+            v-for="moment in momentResults"
+            :key="moment.id"
+            v-show="moment.id !== momentId"
             type="button"
-            class="text-button target-clear"
-            @click="clearTargets"
+            class="focus-entry-result"
+            @click="selectMoment(moment)"
           >
-            Clear target
+            <strong>{{ moment.title }}</strong>
+            <span>{{ moment.date_text || 'Undated' }}</span>
           </button>
-        </template>
+        </div>
+
       </div>
 
       <div class="focus-start">
-        <div class="trust-strip">
+        <div v-if="mode === 'record'" class="trust-strip">
           <span>{{ maxMinutes }} min max</span>
           <span>Keep screen awake</span>
           <span>Local recovery active</span>
@@ -1121,14 +1078,6 @@ const app = Vue.createApp({
       return [...this.coreArcs, ...this.storylineArcs];
     },
 
-    suggestions() {
-      return (this.bootstrap.suggested_topics || []).slice(0, 5);
-    },
-
-    topSuggestion() {
-      return this.suggestions[0] || null;
-    },
-
     maxSessionSeconds() {
       return this.bootstrap.max_session_seconds || DEFAULT_SESSION_SECONDS;
     },
@@ -1147,32 +1096,6 @@ const app = Vue.createApp({
 
     exploredCoreArcCount() {
       return this.coreArcs.filter((arc) => arc.moment_count > 0).length;
-    },
-
-    // The Life Map is the era spine (plan Tier 1: Life Spine), seeded
-    // with the archive; it is in place as soon as eras exist.
-    lifeMapStatus() {
-      return this.eras.length ? 'covered' : 'current';
-    },
-
-    eraSweepStatus() {
-      if (!this.eras.length) return 'pending';
-      return this.eras.every((era) => era.baseline_status !== 'pending')
-        ? 'covered'
-        : 'current';
-    },
-
-    arcSweepStatus() {
-      if (!this.coreArcs.length) return 'pending';
-      return this.exploredCoreArcCount === this.coreArcs.length
-        ? 'covered'
-        : 'current';
-    },
-
-    foundationComplete() {
-      return this.lifeMapStatus === 'covered' &&
-        this.eraSweepStatus === 'covered' &&
-        this.arcSweepStatus === 'covered';
     },
 
     recentSessions() {
@@ -1416,12 +1339,6 @@ const app = Vue.createApp({
       else array.splice(index, 1);
     },
 
-    stepClass(status) {
-      if (status === 'covered') return 'complete';
-      if (status === 'current') return 'current';
-      return 'pending';
-    },
-
     displayEraStatus(status) {
       if (status === 'baselined') return 'Sketched';
       if (status === 'skipped') return 'Set aside';
@@ -1574,21 +1491,6 @@ const app = Vue.createApp({
       this.openEraMenuId = null;
       this.view = mode;
       this.setupFocus = { ...focus };
-    },
-
-    /** Plan 4.2 Path A: tapping a suggestion card launches the session. */
-    startSuggestion(card) {
-      this.setView('live');
-      if (!card || this.view !== 'live') return;
-
-      this.startCapture('live', {
-        topic_directive: '',
-        era_id: card.era_id || null,
-        arc_id: card.arc_id || null,
-        moment_id: card.moment_id || null,
-        open_ended: false,
-        title: card.title,
-      });
     },
 
     /*
